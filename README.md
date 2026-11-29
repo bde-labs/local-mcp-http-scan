@@ -1,5 +1,14 @@
-# local-mcp-http-scan
+# Local MCP HTTP scan
 
-Open-source tool published by BDE.
+This offline scanner is a pre-install and review aid. A clean scan does not prove a server is safe. It never imports or runs scanned files. Matching is line-based; `transport-without-guard` checks guards at file level, so a guard in another file needs a manual look. Real fixes are stdio, a token, and the SDK's own Host/Origin validation.
 
-From this folder, `bash check` runs the tests.
+JavaScript guard detection uses a conservative lexical heuristic, not a full JavaScript parser. It ignores comments, string text, and regular expression literals. It scans template expressions as code. Review unusual syntax manually.
+
+From this directory, run `python3 -B -m local_mcp_http_scan.cli TARGET`. The output includes rule names and advisory links. Exit codes are 0 for no findings, 1 for findings, and 2 for errors. Source files larger than 1 MiB or invalid UTF-8 are reported without scanning.
+
+Rules and related advisories:
+
+- `host-header-as-peer`: [GHSA-2gpf-2492-q9jh](https://github.com/advisories/GHSA-2gpf-2492-q9jh), [GHSA-f8rf-rcrx-h6r9](https://github.com/advisories/GHSA-f8rf-rcrx-h6r9)
+- `wildcard-cors`: [GHSA-rvjm-7hvp-f868](https://github.com/datalayer/jupyter-mcp-server/security/advisories/GHSA-rvjm-7hvp-f868)
+- `bind-all-default`: [GHSA-9x8x-crjq-g64h](https://github.com/advisories/GHSA-9x8x-crjq-g64h), [GHSA-f8rf-rcrx-h6r9](https://github.com/advisories/GHSA-f8rf-rcrx-h6r9)
+- `transport-without-guard`: [GHSA-833v-v58w-294h](https://github.com/advisories/GHSA-833v-v58w-294h), [GHSA-pqh8-4pj7-32xx](https://github.com/advisories/GHSA-pqh8-4pj7-32xx), [GHSA-44wm-wffw-6fq9](https://github.com/advisories/GHSA-44wm-wffw-6fq9), [GHSA-mx6p-3fg7-v6pj](https://github.com/advisories/GHSA-mx6p-3fg7-v6pj)
