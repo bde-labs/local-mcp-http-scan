@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+python3 -B -m unittest discover -s tests -t . -v
+python3 -B -m local_mcp_http_scan.cli samples/pass
+set +e
+python3 -B -m local_mcp_http_scan.cli samples/fail-host
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    exit 1
+fi
