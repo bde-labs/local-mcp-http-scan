@@ -1,0 +1,2 @@
+// SAMPLE ONLY
+cors()
