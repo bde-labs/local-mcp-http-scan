@@ -1,0 +1,411 @@
+import io
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import patch
+from typing import List, Tuple
+from local_mcp_http_scan.classify import Finding, classify_file, classify_line
+from local_mcp_http_scan.load import Snapshot, load_folder
+from local_mcp_http_scan.report import render, scan
+from local_mcp_http_scan.cli import main
+
+
+class Entry:
+    def __init__(self, name: str, directory: bool = False) -> None:
+        self.name = name
+        self.directory = directory
+
+    def is_dir(self, follow_symlinks: bool = True) -> bool:
+        return self.directory
+
+    def is_file(self, follow_symlinks: bool = True) -> bool:
+        return not self.directory
+
+
+class Entries:
+    def __init__(self, entries: List[Entry]) -> None:
+        self.entries = entries
+
+    def __enter__(self) -> List[Entry]:
+        return self.entries
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+class ScannerTests(unittest.TestCase):
+    def check_line(self, text: str, rule: str, expected: bool = True) -> None:
+        self.assertEqual(any(f.rule == rule for f in classify_line('x.py', 1, text)), expected)
+
+    def check_file(self, path: str, text: str, count: int) -> None:
+        self.assertEqual(sum(f.rule == 'transport-without-guard' for f in classify_file(path, text)), count)
+
+    def load_fake(self, entries: List[Entry], data: bytes = b'', symlinks: Tuple[str, ...] = ()) -> Snapshot:
+        with patch('local_mcp_http_scan.load.os.scandir', return_value=Entries(entries)):
+            return load_folder('root', is_symlink=lambda path: path.rsplit('/', 1)[-1] in symlinks, read_bytes=lambda path: data)
+
+    def cli(self, args: List[str]) -> Tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = main(args, out, err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_host_request_url_hostname_localhost(self) -> None:
+        self.check_line('request.url.hostname == "localhost"', 'host-header-as-peer', True)
+
+    def test_host_request_headers_bracket_double(self) -> None:
+        self.check_line('request.headers["host"] == "localhost"', 'host-header-as-peer', True)
+
+    def test_host_request_headers_bracket_single(self) -> None:
+        self.check_line("request.headers['host'] == 'localhost'", 'host-header-as-peer', True)
+
+    def test_host_request_headers_get_double(self) -> None:
+        self.check_line('request.headers.get("host") == "localhost"', 'host-header-as-peer', True)
+
+    def test_host_request_headers_get_single(self) -> None:
+        self.check_line("request.headers.get('host') == 'localhost'", 'host-header-as-peer', True)
+
+    def test_host_header_name_is_case_insensitive(self) -> None:
+        for access in ('request.headers["Host"]', "request.headers[ 'HOST' ]", 'request.headers.get("HoSt")'):
+            with self.subTest(access=access):
+                self.check_line(access + ' == "localhost"', 'host-header-as-peer')
+        self.check_line('request.headers.get("Hostile") == "localhost"', 'host-header-as-peer', False)
+
+    def test_host_req_hostname(self) -> None:
+        self.check_line('req.hostname == "localhost"', 'host-header-as-peer', True)
+
+    def test_host_req_headers_host(self) -> None:
+        self.check_line('req.headers.host == "localhost"', 'host-header-as-peer', True)
+
+    def test_host_local_literal_127(self) -> None:
+        self.check_line('req.hostname == "127.0.0.1"', 'host-header-as-peer', True)
+
+    def test_host_local_literal_ipv6(self) -> None:
+        self.check_line("req.hostname == '::1'", 'host-header-as-peer', True)
+
+    def test_host_peer_client_host_not_reported(self) -> None:
+        self.check_line('request.client.host == "localhost"', 'host-header-as-peer', False)
+
+    def test_host_peer_remote_address_not_reported(self) -> None:
+        self.check_line('req.socket.remoteAddress == "localhost"', 'host-header-as-peer', False)
+
+    def test_host_token_without_literal_not_reported(self) -> None:
+        self.check_line('req.hostname', 'host-header-as-peer', False)
+
+    def test_cors_allow_origins_star(self) -> None:
+        self.check_line('allow_origins=["*"]', 'wildcard-cors', True)
+
+    def test_cors_allow_origins_star_with_whitespace_and_trailing_comma(self) -> None:
+        for line in ('allow_origins=[ "*" ]', "allow_origins=[ '*', ]", 'allow_origins=["*",]'):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', True)
+
+    def test_cors_allow_origins_or_star(self) -> None:
+        self.check_line('allow_origins=x or ["*"]', 'wildcard-cors', True)
+
+    def test_cors_empty_call(self) -> None:
+        self.check_line('cors()', 'wildcard-cors', True)
+
+    def test_cors_empty_call_with_spaces(self) -> None:
+        self.check_line('cors( \t )', 'wildcard-cors', True)
+
+    def test_cors_empty_options(self) -> None:
+        for line in ('cors({})', 'cors( { \t } )'):
+            self.check_line(line, 'wildcard-cors', True)
+        self.check_line('cors({origin: "https://example.invalid"})', 'wildcard-cors', False)
+
+    def test_host_header_alternative_access(self) -> None:
+        for expr in ('request.headers.host', 'request.headers.Host', 'req.headers["host"]', "req.headers['Host']"):
+            self.check_line(expr + ' == "localhost"', 'host-header-as-peer', True)
+        self.check_line('request.headers.hostname == "localhost"', 'host-header-as-peer', False)
+
+    def test_nullish_bind_default(self) -> None:
+        self.check_line('process.env.HOST ?? "0.0.0.0"', 'bind-all-default', True)
+        self.check_line('process.env.HOST ?? "127.0.0.1"', 'bind-all-default', False)
+
+    def test_positional_listen_host(self) -> None:
+        for line in ('server.listen(3000, "0.0.0.0")',
+                     "app.listen(PORT, '::', callback)",
+                     'server.listen(process.env.PORT, "0.0.0.0", ready)',
+                     'server.listen("3000", "0.0.0.0")'):
+            with self.subTest(line=line):
+                self.check_line(line, 'bind-all-default', True)
+        self.check_line('server.listen(3000, "127.0.0.1")', 'bind-all-default', False)
+        self.check_line('server.log(3000, "0.0.0.0")', 'bind-all-default', False)
+
+    def test_cors_origin_single_quotes(self) -> None:
+        self.check_line("cors({origin: '*'})", 'wildcard-cors', True)
+
+    def test_cors_origin_double_quotes(self) -> None:
+        self.check_line('cors({origin: "*"})', 'wildcard-cors', True)
+
+    def test_cors_origin_before_call(self) -> None:
+        self.check_line("origin: '*'; cors({origin: '*'})", 'wildcard-cors', True)
+        self.check_line("origin: '*'; cors({})", 'wildcard-cors', True)
+
+    def test_cors_explicit_origin_not_reported(self) -> None:
+        self.check_line('cors({origin: "https://example.invalid"})', 'wildcard-cors', False)
+
+    def test_cors_allow_origins_explicit_not_reported(self) -> None:
+        self.check_line('allow_origins=["https://example.invalid"]', 'wildcard-cors', False)
+
+    def test_cors_create_cors_identifier_not_reported(self) -> None:
+        self.check_line('createCors()', 'wildcard-cors', False)
+
+    def test_bind_os_getenv_host(self) -> None:
+        self.check_line('os.getenv("HOST", "0.0.0.0")', 'bind-all-default', True)
+
+    def test_bind_process_env_host(self) -> None:
+        self.check_line('process.env.HOST || "0.0.0.0"', 'bind-all-default', True)
+
+    def test_bind_host_equals(self) -> None:
+        self.check_line('host="0.0.0.0"', 'bind-all-default', True)
+
+    def test_bind_host_colon(self) -> None:
+        self.check_line("host: '0.0.0.0'", 'bind-all-default', True)
+
+    def test_bind_argparse_default(self) -> None:
+        self.check_line('host, default="0.0.0.0"', 'bind-all-default', True)
+
+    def test_bind_ipv6_all(self) -> None:
+        self.check_line('host="::"', 'bind-all-default', True)
+
+    def test_bind_loopback_127_not_reported(self) -> None:
+        self.check_line('host="127.0.0.1"', 'bind-all-default', False)
+
+    def test_bind_ipv6_loopback_literal_not_reported(self) -> None:
+        self.check_line('host="::1"', 'bind-all-default', False)
+
+    def test_bind_hostname_identifier_not_reported(self) -> None:
+        self.check_line('hostname="0.0.0.0"', 'bind-all-default', False)
+
+    def test_host_tokens_split_across_lines_not_reported(self) -> None:
+        self.assertEqual(classify_file("x.py", "req.hostname\n\"localhost\""), [])
+
+    def test_transport_streamable_without_guard(self) -> None:
+        self.check_file('x.ts', 'StreamableHTTPServerTransport(', 1)
+
+    def test_transport_sse_without_guard(self) -> None:
+        self.check_file('x.js', 'SSEServerTransport(', 1)
+
+    def test_transport_streamable_with_enable_true_same_file(self) -> None:
+        self.check_file('x.ts', 'StreamableHTTPServerTransport(\nenableDnsRebindingProtection: true', 0)
+
+    def test_transport_with_host_header_validation_same_file(self) -> None:
+        self.check_file('x.ts', 'StreamableHTTPServerTransport(\nhostHeaderValidation(', 0)
+
+    def test_transport_with_create_mcp_express_app_same_file(self) -> None:
+        self.check_file('x.ts', 'StreamableHTTPServerTransport(\ncreateMcpExpressApp(', 0)
+
+    def test_transport_guard_in_comments_or_string_does_not_count(self) -> None:
+        for decoy in ('// enableDnsRebindingProtection: true',
+                      '/*\nhostHeaderValidation(\n*/',
+                      'const note = "createMcpExpressApp(";'):
+            with self.subTest(decoy=decoy):
+                self.check_file('x.ts', 'StreamableHTTPServerTransport({});\n' + decoy, 1)
+
+    def test_transport_comment_markers_in_string_do_not_mask_guard(self) -> None:
+        self.check_file('x.ts', 'const url = "http://example";\nStreamableHTTPServerTransport(\nenableDnsRebindingProtection: true', 0)
+
+    def test_transport_regex_literals_do_not_mask_guard(self) -> None:
+        for literal in (r'''/['"]/''', r'/[/*]/', r'/foo\\/bar/'):
+            with self.subTest(literal=literal):
+                self.check_file('x.js', 'const pattern = ' + literal + ';\nStreamableHTTPServerTransport(\ncreateMcpExpressApp(', 0)
+
+    def test_transport_guard_in_regex_does_not_count(self) -> None:
+        self.check_file('x.js', r'const pattern = /createMcpExpressApp\(/;' + '\nStreamableHTTPServerTransport(', 1)
+
+    def test_transport_regex_after_expression_keywords_does_not_supply_guard(self) -> None:
+        for word in ('typeof', 'of', 'in', 'instanceof', 'delete', 'void', 'yield', 'await'):
+            with self.subTest(word=word):
+                self.check_file('x.js', word + ' /createMcpExpressApp()/;\nStreamableHTTPServerTransport(', 1)
+        self.check_file('x.js', 'x / /createMcpExpressApp()/.test(y);\nStreamableHTTPServerTransport(', 1)
+
+    def test_transport_regex_after_control_condition_preserves_guard(self) -> None:
+        self.check_file('x.js', 'if (ready) /"/.test(value);\nStreamableHTTPServerTransport(\ncreateMcpExpressApp(', 0)
+
+    def test_transport_division_after_postfix_keeps_same_line_guard(self) -> None:
+        for operator in ('++', '--'):
+            with self.subTest(operator=operator):
+                self.check_file('x.js', 'const rate = count' + operator + ' / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_division_after_keyword_property_keeps_guard(self) -> None:
+        self.check_file('x.js', 'const rate = stats.in / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+        self.check_file('x.js', 'obj.if(x) / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_division_after_nonnull_assertion_keeps_guard(self) -> None:
+        self.check_file('x.ts', 'const rate = count! / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+        self.check_file('x.ts', 'return !/createMcpExpressApp()/.test(x);\nStreamableHTTPServerTransport(', 1)
+        self.check_file('x.ts', 'if (ready) !/"/.test(x); createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+        self.check_file('x.ts', 'if (ready) !/createMcpExpressApp()/.test(x);\nStreamableHTTPServerTransport(', 1)
+
+    def test_transport_division_after_object_literal_keeps_guard(self) -> None:
+        self.check_file('x.js', 'const n = {valueOf: () => 10} / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_regex_after_export_default_does_not_mask_guard(self) -> None:
+        self.check_file('x.js', 'export default /"/;\ncreateMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_division_after_function_expression_keeps_guard(self) -> None:
+        self.check_file('x.js', 'const n = function() {} / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+        self.check_file('x.js', 'const n = function(x = f()) {} / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_division_after_class_expression_keeps_guard(self) -> None:
+        self.check_file('x.js', 'const n = class {} / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+        self.check_file('x.js', 'const n = class Demo extends Base {} / 2; createMcpExpressApp();\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_guard_in_template_expression_counts(self) -> None:
+        self.check_file('x.js', '`${{ value: createMcpExpressApp() }}`;\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_guard_in_template_text_does_not_count(self) -> None:
+        self.check_file('x.js', '`createMcpExpressApp(`;\nStreamableHTTPServerTransport(', 1)
+
+    def test_transport_guard_in_nested_template_expression_counts(self) -> None:
+        self.check_file('x.js', '`${`nested ${createMcpExpressApp()}`}`;\nStreamableHTTPServerTransport(', 0)
+
+    def test_transport_python_enable_false(self) -> None:
+        self.check_file('x.py', 'enable_dns_rebinding_protection=False', 1)
+
+    def test_transport_python_constructor_string_not_reported(self) -> None:
+        self.check_file('x.py', 'StreamableHTTPServerTransport(', 0)
+
+    def test_transport_each_constructor_line_reported(self) -> None:
+        self.check_file('x.ts', 'StreamableHTTPServerTransport(\nSSEServerTransport(', 2)
+
+    def test_leading_bom_removed(self) -> None:
+        self.assertEqual(self.load_fake([Entry('x.py')], b'\xef\xbb\xbfhello').files, [('x.py', 'hello')])
+
+    def test_not_utf8_finding_only(self) -> None:
+        result = self.load_fake([Entry('x.py')], b'\xff')
+        self.assertEqual((result.files, [f.rule for f in result.notes]), ([], ['not-utf8']))
+
+    def test_too_large_finding(self) -> None:
+        result = self.load_fake([Entry('x.py')], b'x' * 1048577)
+        self.assertEqual((result.files, result.notes[0].rule), ([], 'too-large'))
+
+    def test_symlink_file_not_read(self) -> None:
+        self.assertEqual(self.load_fake([Entry('x.py')], symlinks=('x.py',)).files, [])
+
+    def test_symlink_dir_not_entered(self) -> None:
+        with patch('local_mcp_http_scan.load.os.scandir', return_value=Entries([Entry('link', True)])) as listing:
+            load_folder('root', is_symlink=lambda path: path.endswith('/link'))
+            self.assertEqual(listing.call_count, 1)
+
+    def check_skipped(self, name: str) -> None:
+        with patch('local_mcp_http_scan.load.os.scandir', return_value=Entries([Entry(name, True)])) as listing:
+            load_folder('root', is_symlink=lambda path: False)
+            self.assertEqual(listing.call_count, 1)
+
+    def test_skip_node_modules(self) -> None:
+        self.check_skipped('node_modules')
+
+    def test_skip_dot_git(self) -> None:
+        self.check_skipped('.git')
+
+    def test_skip_pycache(self) -> None:
+        self.check_skipped('__pycache__')
+
+    def test_scans_target_build_outputs_but_not_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for directory in ('dist', 'build', 'node_modules'):
+                folder = pathlib.Path(root, directory)
+                folder.mkdir()
+                (folder / 'server.js').write_text('new SSEServerTransport()', encoding='utf-8')
+            snapshot = load_folder(root)
+            self.assertEqual({path for path, _ in snapshot.files}, {'dist/server.js', 'build/server.js'})
+            self.assertEqual(len(scan(snapshot)), 2)
+
+    def test_suffix_tsx_pyi_dts_not_scanned(self) -> None:
+        self.assertEqual(self.load_fake([Entry('x.tsx'), Entry('x.pyi'), Entry('x.d.ts')]).files, [])
+
+    def test_hidden_source_directories_are_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for directory in ('.server', '.config/nested', '.git', '.pytest_cache'):
+                folder = pathlib.Path(root, directory)
+                folder.mkdir(parents=True)
+                (folder / 'server.js').write_text('new SSEServerTransport()', encoding='utf-8')
+            snapshot = load_folder(root)
+            self.assertEqual({path for path, _ in snapshot.files}, {'.server/server.js', '.config/nested/server.js'})
+            self.assertEqual(len(scan(snapshot)), 2)
+
+    def test_hidden_source_file_scanned(self) -> None:
+        self.assertEqual(self.load_fake([Entry('.hidden.PY')]).files, [('.hidden.PY', '')])
+
+    def test_load_read_oserror(self) -> None:
+        with patch('local_mcp_http_scan.load.os.scandir', return_value=Entries([Entry('x.py')])):
+            with self.assertRaises(OSError):
+                load_folder('root', is_symlink=lambda path: False, read_bytes=self.fail_read)
+
+    def fail_read(self, path: str) -> bytes:
+        raise OSError('read failed')
+
+    def test_render_no_findings(self) -> None:
+        self.assertEqual(render([], 9), ('no findings (9 files scanned)\n', 0))
+
+    def test_render_findings_and_summary(self) -> None:
+        self.assertEqual(render([Finding('a.py', 2, 'wildcard-cors', 'detail')], 1), ('a.py:2: wildcard-cors: detail\nfindings: 1 (1 files scanned)\n', 1))
+
+    def test_render_detail_includes_advisory_url(self) -> None:
+        output, code = render(classify_line('a.py', 1, 'req.hostname == "localhost"'), 1)
+        self.assertIn('https://github.com/advisories/GHSA-2gpf-2492-q9jh', output)
+
+    def test_sort_order(self) -> None:
+        notes = [Finding('b', 0, 'too-large', ''), Finding('a', 1, 'wildcard-cors', ''), Finding('a', 1, 'host-header-as-peer', ''), Finding('a', 0, 'not-utf8', '')]
+        self.assertEqual([f.rule for f in scan(Snapshot([], notes))], ['not-utf8', 'host-header-as-peer', 'wildcard-cors', 'too-large'])
+
+    def test_path_with_control_char_escaped(self) -> None:
+        self.assertTrue(render([Finding('a\nb.py', 1, 'wildcard-cors', 'detail')], 1)[0].startswith('a\\nb.py:1:'))
+
+    def test_cli_pass_exit_0(self) -> None:
+        self.assertEqual(self.cli(['samples/pass']), (0, 'no findings (9 files scanned)\n', ''))
+
+    def test_cli_fail_host_exit_1(self) -> None:
+        code, out, err = self.cli(['samples/fail-host'])
+        self.assertEqual((code, err, out.count('host-header-as-peer')), (1, '', 2))
+        self.assertTrue(out.endswith('findings: 2 (2 files scanned)\n'))
+
+    def test_cli_fail_cors_exit_1(self) -> None:
+        code, out, err = self.cli(['samples/fail-cors'])
+        self.assertEqual((code, err, out.count('wildcard-cors')), (1, '', 2))
+
+    def test_cli_scanned_count_excludes_skipped_files(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = pathlib.Path(root)
+            (directory / 'clean.py').write_text('pass\n', encoding='utf-8')
+            (directory / 'invalid.py').write_bytes(b'\xff')
+            (directory / 'large.py').write_bytes(b'x' * 1048577)
+            code, out, err = self.cli([root])
+            self.assertEqual((code, err), (1, ''))
+            self.assertIn('not-utf8', out)
+            self.assertIn('too-large', out)
+            self.assertTrue(out.endswith('findings: 2 (1 files scanned)\n'))
+
+    def test_cli_fail_bind_transport_exit_1(self) -> None:
+        code, out, err = self.cli(['samples/fail-bind-transport'])
+        self.assertEqual((code, err, out.count('bind-all-default'), out.count('transport-without-guard')), (1, '', 1, 2))
+
+    def test_cli_no_args(self) -> None:
+        self.assertEqual(self.cli([])[0], 2)
+
+    def test_cli_two_targets(self) -> None:
+        self.assertEqual(self.cli(['samples/pass', 'samples/pass'])[0], 2)
+
+    def test_cli_dash_target(self) -> None:
+        self.assertEqual(self.cli(['-target'])[0], 2)
+
+    def test_cli_missing_target(self) -> None:
+        self.assertEqual(self.cli(['samples/missing'])[0], 2)
+
+    def test_cli_target_is_file(self) -> None:
+        self.assertEqual(self.cli(['samples/pass/peer.py'])[0], 2)
+
+    def test_cli_empty_stdout_on_error(self) -> None:
+        code, out, err = self.cli([])
+        self.assertEqual((code, out), (2, ''))
+        self.assertTrue(err.startswith('error: '))
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_cli_oserror_exit_2(self) -> None:
+        with patch('local_mcp_http_scan.cli.load_folder', side_effect=OSError('failed')):
+            code, out, err = self.cli(['samples/pass'])
+        self.assertEqual((code, out), (2, ''))
+        self.assertTrue(err.startswith('error: '))
+        self.assertEqual(len(err.splitlines()), 1)
