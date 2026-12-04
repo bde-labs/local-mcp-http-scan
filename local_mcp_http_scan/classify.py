@@ -1,0 +1,1863 @@
+"""Pure source classification rules."""
+import ast
+import bisect
+import io
+import re
+import tokenize
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    rule: str
+    detail: str
+
+
+HOST_DETAIL = 'Host header used as a localhost peer check https://github.com/advisories/GHSA-2gpf-2492-q9jh'
+CORS_DETAIL = 'wildcard CORS origin https://github.com/datalayer/jupyter-mcp-server/security/advisories/GHSA-rvjm-7hvp-f868'
+BIND_DETAIL = 'default bind address is all interfaces https://github.com/advisories/GHSA-9x8x-crjq-g64h'
+BIND_UNCERTAIN = 'listen arguments may use an unspecified TCP host; manual review required'
+LISTEN_REF = r"(?:\.[ \t]*listen|\[[ \t]*[\"'`]listen[\"'`][ \t]*\])(?:!|\?\.)?"
+TRANSPORT_DETAIL = 'file-level; a guard in another file needs a manual look https://github.com/advisories/GHSA-833v-v58w-294h'
+IDENT_LEFT = r'(?<![A-Za-z0-9_])'
+IDENT_RIGHT = r'(?![A-Za-z0-9_])'
+LOCAL = r'''(?:"(?:localhost|127\.0\.0\.1|::1)"|'(?:localhost|127\.0\.0\.1|::1)')'''
+LOCAL_HEADER_VALUE = r'(?:localhost|127\.0\.0\.1)(?::[0-9]+)?|::1|\[::1\](?::[0-9]+)?'
+LOCAL_HEADER = r'''(?:"(?:''' + LOCAL_HEADER_VALUE + r''')"|'(?:''' + LOCAL_HEADER_VALUE + r''')')'''
+BIND = r'''(?:"(?:0\.0\.0\.0|::)"|'(?:0\.0\.0\.0|::)')'''
+HOST_TOKENS = ('request.url.hostname', 'request.headers["host"]', "request.headers['host']", 'request.headers.get("host")', "request.headers.get('host')", 'req.hostname', 'req.headers.host')
+HOST_HEADER = re.compile(r'''(?<![A-Za-z0-9_])(?:req|request)\.headers(?:[ \t]*\[[ \t]*(["'])(?i:host)\1[ \t]*\]|[ \t]*\.get[ \t]*\([ \t]*(["'])(?i:host)\2[ \t]*\)|[ \t]*\.(?i:host)(?![A-Za-z0-9_]))''')
+# Express req.get('host') and req.header('host') are case-insensitive accessors
+# for the Host header. They only have that meaning in JavaScript/TypeScript, so
+# host_reference() applies this pattern to JS files only (a Python mapping named
+# req with a 'host' key is not a Host-header read).
+EXPRESS_HOST_ACCESSOR = re.compile(r'''(?<![A-Za-z0-9_$])(?:req|request)[ \t]*\.[ \t]*(?:get|header)[ \t]*\([ \t]*(["'])(?i:host)\1[ \t]*\)''')
+CONSTRUCTOR = re.compile(r'(?:StreamableHTTPServerTransport|SSEServerTransport)[ \t]*\(')
+# The rebinding key may be bare, quoted or computed ({["key"]: true}); quoted
+# spellings are rewritten to the bare name before this search (guard_code).
+GUARD = re.compile(r'(?:enableDnsRebindingProtection[ \t]*(?:\][ \t]*)?:[ \t]*true|hostHeaderValidation[ \t]*\(|createMcpExpressApp[ \t]*\()')
+GUARD_KEY = 'enableDnsRebindingProtection'
+# Words that may sit before a method name in a class, object literal or
+# TypeScript interface member: "static async hostHeaderValidation() {".
+MEMBER_MODIFIERS = frozenset(('async', 'static', 'get', 'set', 'public', 'private', 'protected',
+                              'override', 'readonly', 'abstract', 'declare', 'accessor'))
+
+
+def _close_paren(code: str, open_paren: int) -> Optional[int]:
+    """Index of the ")" that pairs with code[open_paren], or None."""
+    depth = 0
+    for index in range(open_paren, len(code)):
+        char = code[index]
+        if char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+            if depth == 0:
+                return index if char == ')' else None
+            if depth < 0:
+                return None
+    return None
+
+
+def guard_declaration(code: str, match) -> bool:
+    """True when a hostHeaderValidation( or createMcpExpressApp( match declares
+    the name (function, method, or member signature) instead of calling it.
+
+    code has comments and string literals masked. A call that is not closed
+    on the scanned text stays a call, so a split call still counts as a guard.
+    """
+    text = match.group(0)
+    if not text.endswith('('):
+        return False  # enableDnsRebindingProtection: true is a value, not a name.
+    start = match.start()
+    before = code[:start].rstrip()
+    while before.endswith('*'):
+        before = before[:-1].rstrip()  # generator: function* name( / *name(
+    words = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', before)
+    if words and words.group(1) == 'function':
+        return True
+    # A method or member declaration without "function" is valid only in a
+    # class body, object literal, interface or type literal. In a block or at
+    # the top level, "name() {" is a call followed by a block statement.
+    if not member_context(code, start):
+        return False
+    # A member declaration starts a member: nothing before it on the scanned
+    # text but modifiers, after "{", "}", ";", "," or a line start (a
+    # semicolonless class field or interface member ends at the line break).
+    first = start
+    while words and words.group(1) in MEMBER_MODIFIERS:
+        first = words.start()
+        before = before[:words.start()].rstrip()
+        while before.endswith('*'):
+            before = before[:-1].rstrip()
+        words = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', before)
+    if before and before[-1] not in '{};,' and '\n' not in code[len(before):first]:
+        return False
+    close = _close_paren(code, match.end() - 1)
+    if close is None:
+        return False
+    after = code[close + 1:].lstrip()
+    # "name(...) {" is a method body; "name(...): T" is a TypeScript return
+    # type on a method, overload or interface member.
+    return after[:1] in ('{', ':')
+
+
+# Words that end the text before a "{" that opens a statement block.
+BLOCK_KEYWORDS = frozenset(('else', 'try', 'finally', 'do'))
+
+
+def member_context(code: str, index: int) -> bool:
+    """True when code[index] sits directly inside a class body, object
+    literal, interface or type literal (the only places where a method or
+    member is declared without the "function" keyword).
+
+    code has comments and string literals masked. The innermost unclosed "{"
+    before index decides: one after ")", "=>", "{", "}", ";", a block keyword
+    or the start of the text opens a block statement; any other "{" (after
+    "=", "(", ",", ":", "[", "return", a class or interface name or a type
+    argument list) opens a member context.
+    """
+    depth = 0
+    for position in range(index - 1, -1, -1):
+        char = code[position]
+        if char in ')]}':
+            depth += 1
+        elif char in '([':
+            if depth == 0:
+                return False  # Inside call arguments or an array, not a body.
+            depth -= 1
+        elif char == '{':
+            if depth:
+                depth -= 1
+                continue
+            prefix = code[:position].rstrip()
+            if not prefix or prefix[-1] in ')};{' or prefix.endswith('=>'):
+                return False
+            word = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', prefix)
+            return not (word and word.group(1) in BLOCK_KEYWORDS)
+    return False
+
+
+# Placeholders that stand for a skipped bracket group in a compressed head.
+_GROUP_MARK = {'{': '\x01', '(': '\x02', '[': '\x03'}
+_WORD_END = re.compile(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z')
+_INTERFACE_HEAD = re.compile(r'(?<![A-Za-z0-9_$.])interface[ \t\r\n]+[A-Za-z_$][A-Za-z0-9_$]*[^=;]*\Z')
+_TYPE_ALIAS_HEAD = re.compile(r'(?<![A-Za-z0-9_$.])type[ \t\r\n]+[A-Za-z_$][A-Za-z0-9_$]*[ \t\r\n]*'
+                              r'(?:<[^;]*?>)?[ \t\r\n]*=(?![=>])(?P<body>(?:[^;=]|=>)*)\Z')
+# A line break inside a type alias body ends the alias without a semicolon
+# when a complete type comes before it and a word starts the next line:
+# "type T = string\nexport default {". A type operator word before the
+# break (keyof, extends, ...) or "=>" continues the type on the next line.
+_ALIAS_LINE_END = re.compile(r'((?<![A-Za-z0-9_$])[A-Za-z0-9_$]+|=>|[\x01\x02\x03\'"`)\]>])[ \t]*[\r\n\u2028\u2029]'
+                             r'[ \t\r\n\u2028\u2029]*[A-Za-z_$@#]')
+_LINE_REST_BLANK = re.compile(r'[ \t]*[\r\n\u2028\u2029]')
+_TYPE_CONTINUE_WORDS = frozenset(('keyof', 'typeof', 'extends', 'infer', 'is', 'as', 'readonly',
+                                  'unique', 'new', 'asserts', 'in', 'of', 'satisfies', 'implements', '=>'))
+_CLASS_HEAD = re.compile(r'(?<![A-Za-z0-9_$.])class(?![A-Za-z0-9_$])[^;=]*\Z')
+_DECLARATOR = re.compile(r'(?<![A-Za-z0-9_$.])(?:const|let|var|using)[ \t\r\n]+'
+                         r'(?:[A-Za-z_$][A-Za-z0-9_$]*|[\x01\x03])[ \t\r\n]*!?[ \t\r\n]*\Z')
+_CLASS_FIELD = re.compile(r'[ \t]*(?:@[A-Za-z_$][A-Za-z0-9_$.]*\x02?[ \t]*)*(?:(?:public|private|protected|static|readonly|declare|override|abstract|accessor)'
+                          r'[ \t]+)*(?:#?[A-Za-z_$][A-Za-z0-9_$]*|\x03)?[ \t]*[?!]?[ \t]*\Z')
+# Words right before "{" that make it a type: x as {...}, satisfies {...},
+# <T extends {...}>, class A implements {...}.
+_TYPE_WORDS = frozenset(('as', 'satisfies', 'extends', 'implements', 'keyof'))
+# A line that starts a new statement after a closed "{...}" group ends a
+# head: "interface A {}\nclass B {".
+_STATEMENT_START = re.compile(r'[ \t]*[\r\n\u2028\u2029][ \t\r\n\u2028\u2029]*[A-Za-z_$@#]')
+# The longest head that is read before a "{" or ":"; a type head is short.
+HEAD_LIMIT = 2048
+# The text before a "{", ":" or "(" whose last word or character is tested.
+WINDOW_LIMIT = 256
+
+
+class TypeContexts:
+    """Tells whether an offset in masked TypeScript code sits in a type-only
+    context: an interface body, a type alias, a type annotation (variable,
+    parameter, class field or return type), a type argument, or an as or
+    satisfies type. A property there is erased at runtime, so it is not a
+    guard. The bracket structure is read once; each "{" is judged once."""
+
+    def __init__(self, code: str, literal_ends: Iterable[int] = ()) -> None:
+        # A masked string literal is blank, so a string type at a line end
+        # ("type T = 'a'\n") would read as an empty alias body. Its closing
+        # quote is kept there so the alias still ends at that line.
+        marked = None  # type: Optional[List[str]]
+        for end in literal_ends:
+            if end < len(code) and _LINE_REST_BLANK.match(code, end + 1):
+                if marked is None:
+                    marked = list(code)
+                marked[end] = "'"
+        if marked is not None:
+            code = ''.join(marked)
+        self.code = code
+        self.parent = {}  # type: dict
+        self.close = {}  # type: dict
+        self.open_of = {}  # type: dict
+        self.memo = {}  # type: dict
+        self.openers = []  # type: List[int]
+        stack = []  # type: List[int]
+        for index, char in enumerate(code):
+            if char in '([{':
+                self.parent[index] = stack[-1] if stack else None
+                self.openers.append(index)
+                stack.append(index)
+            elif char in ')]}' and stack and code[stack[-1]] + char in ('()', '[]', '{}'):
+                # A closer of another kind is left alone: a masked computed
+                # key (["key"]) keeps its "]" but not its "[".
+                start = stack.pop()
+                self.close[start] = index
+                self.open_of[index] = start
+
+    def container(self, index: int) -> Optional[int]:
+        """The innermost bracket that is open at index, or None."""
+        position = bisect.bisect_left(self.openers, index) - 1
+        if position < 0:
+            return None
+        # The nearest opener before index, or else the first of its parents
+        # that is still open at index.
+        start = self.openers[position]  # type: Optional[int]
+        while start is not None and self.close.get(start, len(self.code)) < index:
+            start = self.parent[start]
+        return start
+
+    def in_type(self, index: int) -> bool:
+        start = self.container(index)
+        while start is not None:
+            if self.code[start] == '{' and self.type_brace(start):
+                return True
+            start = self.parent[start]
+        return False
+
+    def head(self, end: int, stops: str) -> Tuple[int, str]:
+        """Walk back from end over code at the same bracket level, with each
+        closed group squeezed to one placeholder. Stop after a character in
+        stops, at an unclosed bracket, before a "{...}" group that ends the
+        previous statement (a line break and a word follow it), or after
+        HEAD_LIMIT steps. Returns (stop offset, head text)."""
+        parts = []  # type: List[str]
+        position = end - 1
+        while position >= 0 and len(parts) < HEAD_LIMIT:
+            char = self.code[position]
+            if char in ')]}' and position in self.open_of:
+                if char == '}' and _STATEMENT_START.match(''.join(reversed(parts[-256:]))):
+                    break
+                start = self.open_of[position]
+                parts.append(_GROUP_MARK[self.code[start]])
+                position = start - 1
+                continue
+            if char in '([{' or char in stops:
+                break
+            parts.append(char)
+            position -= 1
+        return position, ''.join(reversed(parts))
+
+    def type_brace(self, brace: int) -> bool:
+        if brace not in self.memo:
+            self.memo[brace] = False  # Breaks any cycle on malformed code.
+            self.memo[brace] = self._type_brace(brace)
+        return self.memo[brace]
+
+    def window(self, index: int) -> Tuple[int, str]:
+        """(base, text): the WINDOW_LIMIT characters before index with
+        trailing space removed, so a search anchored at their end stays
+        bounded. Only the last word or character of it is tested."""
+        base = max(0, index - WINDOW_LIMIT)
+        return base, self.code[base:index].rstrip()
+
+    def _type_brace(self, brace: int) -> bool:
+        base, before = self.window(brace)
+        last = before[-1:]
+        if last == ':' and not before.endswith('::'):
+            return self._annotation_colon(base + len(before) - 1)
+        if last == '<' or (last in '|&' and before[-2:-1] != last):
+            return True  # Partial<{...}>, A & {...}, | {...}
+        word = _WORD_END.search(before)
+        if word and word.group(1) in _TYPE_WORDS and before[word.start() - 1:word.start()] != '.':
+            return True
+        if last == ',' and self._in_type_arguments(base + len(before) - 1):
+            return True  # Map<string, {...}>
+        _, text = self.head(brace, ';')
+        if _INTERFACE_HEAD.search(text):
+            return True
+        alias = _TYPE_ALIAS_HEAD.search(text)
+        return bool(alias) and not _alias_ended(alias.group('body'))
+
+    def _in_type_arguments(self, comma: int) -> bool:
+        """True when comma separates type arguments: an unclosed < after a
+        name comes before it at the same bracket level."""
+        _, text = self.head(comma, ';=')
+        depth = 0
+        for index in range(len(text) - 1, -1, -1):
+            char = text[index]
+            if char == '>' and text[index - 1:index] != '=':
+                depth += 1
+            elif char == '<':
+                if depth == 0:
+                    return bool(_WORD_END.search(text[:index].rstrip()))
+                depth -= 1
+        return False
+
+    def _annotation_colon(self, colon: int) -> bool:
+        """True when the ":" at colon starts a type annotation, not an object
+        property value, a conditional branch, a label or a case."""
+        code = self.code
+        base, before = self.window(colon)
+        if before.endswith(')') and base + len(before) - 1 in self.open_of:
+            return self._return_type(self.open_of[base + len(before) - 1], colon)
+        stop, text = self.head(colon, ',;')
+        # The head stops at the bracket that holds it, or else (at "," or
+        # ";", a statement break or the step limit) that bracket is looked up.
+        outer = stop if stop >= 0 and code[stop] in '([{' else self.container(colon)
+        if outer is None:
+            return bool(_DECLARATOR.search(text))
+        kind = code[outer]
+        if kind == '(':
+            # In call arguments a ":" belongs to a conditional; only a
+            # parameter has a ":" with no "?" before it (opts?: is optional).
+            return '?' not in text.rstrip().rstrip('?')
+        if kind == '[':
+            return False
+        if self.type_brace(outer):
+            return True
+        _, owner = self.head(outer, ';')
+        if _CLASS_HEAD.search(owner):
+            line = re.split(r'[\r\n\u2028\u2029]', text)[-1]
+            return bool(_CLASS_FIELD.match(line))
+        if member_context(code, outer + 1):
+            return False  # An object literal: key: {...} is a value.
+        return bool(_DECLARATOR.search(text))
+
+    def _return_type(self, open_paren: int, colon: int) -> bool:
+        """True when the ":" after the parameter list at open_paren starts a
+        return type: of a function, a method or an arrow function."""
+        code = self.code
+        base, before = self.window(open_paren)
+        if re.search(r'[A-Za-z0-9_$][ \t]*<[^;=()]*>\Z', before):
+            return True  # Generic parameters: f<T>(): {...} is a signature.
+        while before.endswith('*'):
+            before = before[:-1].rstrip()
+        word = _WORD_END.search(before)
+        if word and word.group(1) == 'function':
+            return True
+        if word:
+            prior = before[:word.start()].rstrip()
+            while prior.endswith('*'):
+                prior = prior[:-1].rstrip()
+            name = _WORD_END.search(prior)
+            if name and name.group(1) == 'function':
+                return True
+            if member_context(code, base + word.start()):
+                while name and name.group(1) in MEMBER_MODIFIERS:
+                    prior = prior[:name.start()].rstrip()
+                    name = _WORD_END.search(prior)
+                if not prior or prior[-1] in '{};,' or '\n' in before[len(prior):word.start()]:
+                    return True
+        # An arrow function: (a): {...} => body.
+        brace = colon + 1
+        while brace < len(code) and code[brace] in ' \t\r\n':
+            brace += 1
+        end = self.close.get(brace)
+        return end is not None and code[end + 1:end + 64].lstrip().startswith('=>')
+
+
+def guard_matches(code: str, literal_ends: Iterable[int] = ()):
+    """GUARD matches in masked JS code that are calls or the option, not
+    declarations and not properties of a TypeScript type. literal_ends are
+    the offsets of string literal closing quotes."""
+    types = None  # type: Optional[TypeContexts]
+    for match in js_identifier_matches(GUARD, code):
+        if guard_declaration(code, match):
+            continue
+        if match.group(0).startswith(GUARD_KEY):
+            if types is None:
+                types = TypeContexts(code, literal_ends)
+            if types.in_type(match.start()):
+                continue
+        yield match
+
+
+def js_identifier_matches(pattern, text):
+    # JavaScript identifier continuation includes Unicode marks and joiners.
+    # Python's identifier check recognizes Unicode continuation characters.
+    for match in pattern.finditer(text):
+        previous = text[match.start() - 1:match.start()]
+        if not previous or not (previous in '$\u200c\u200d' or ('a' + previous).isidentifier()):
+            yield match
+
+
+def identifier_part(char: str, js: bool) -> bool:
+    return bool(char) and ((js and char in '$\u200c\u200d') or ('a' + char).isidentifier())
+
+
+def bounded_name_matches(pattern: str, text: str, js: bool):
+    for match in re.finditer(pattern, text):
+        start, end = match.span('name')
+        before = text[start - 1:start] if start else ''
+        after = text[end:end + 1]
+        if not identifier_part(before, js) and not identifier_part(after, js):
+            yield match
+
+
+# A bare JavaScript identifier that may contain \uHHHH or \u{H...} escapes.
+ESCAPED_IDENT = r'(?:[A-Za-z0-9_$\u200c\u200d]|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\})+'
+
+
+def decoded_identifier(text: str) -> Optional[str]:
+    """The name a bare identifier with escapes spells (or\\u0069gin is
+    origin), or None when it holds no escape or cannot be decoded exactly."""
+    if '\\' not in text:
+        return None
+    return js_string_value(text)
+
+
+# The JavaScript tokens after which a slash starts a regex literal, not a division.
+REGEX_BEFORE = set('(,=:[!&|?{};+-*%~^<>')
+REGEX_KEYWORD = re.compile(r'(?<![A-Za-z0-9_$])(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)\Z')
+
+
+def postfix_update_before(text: str, end: int) -> bool:
+    """True when text[end] closes a postfix ++ or -- (a++, x[i]--, f()++),
+    after which a slash is a division. A + or - that is one half of the pair
+    is not an operator that can start a regex literal there."""
+    if end < 1 or text[end] not in '+-' or text[end - 1] != text[end]:
+        return False
+    operand = end - 2
+    if operand >= 0 and text[operand] == text[end]:
+        # A run of three (a++ +/x/) leaves the last sign as a binary operator.
+        return False
+    while operand >= 0 and text[operand] in ' \t':
+        operand -= 1
+    if operand < 0:
+        return False
+    if text[operand] in ')]':
+        return True
+    if not (text[operand].isalnum() or text[operand] in '_$'):
+        return False
+    word_start = operand
+    while word_start > 0 and (text[word_start - 1].isalnum() or text[word_start - 1] in '_$'):
+        word_start -= 1
+    return not REGEX_KEYWORD.search(text[word_start:operand + 1])
+
+
+def regex_literal_end(text: str, index: int) -> Optional[int]:
+    """The offset after a regex literal (and its flags) that starts at
+    text[index], or None when the slash there is a division, a comment or a
+    regex that does not close on its line. Braces and quotes inside a regex
+    literal, such as /}/, are pattern text, not delimiters."""
+    if text[index] != '/' or text.startswith('//', index) or text.startswith('/*', index):
+        return None
+    before = index - 1
+    while before >= 0 and text[before] in ' \t\r\n\u2028\u2029':
+        before -= 1
+    if before >= 0 and text[before] not in REGEX_BEFORE and not REGEX_KEYWORD.search(text[max(0, before - 9):before + 1]):
+        return None
+    if postfix_update_before(text, before):
+        return None
+    position = index + 1
+    in_class = False
+    while position < len(text):
+        char = text[position]
+        if char in '\r\n\u2028\u2029':
+            return None
+        if char == '\\':
+            position += 2
+            continue
+        if in_class:
+            in_class = char != ']'
+        elif char == '[':
+            in_class = True
+        elif char == '/':
+            position += 1
+            while position < len(text) and (text[position].isalnum() or text[position] in '_$'):
+                position += 1
+            return position
+        position += 1
+    return None
+
+
+# A top-level origin key: bare, quoted, or a computed string-literal key
+# such as ["origin"] or [`origin`], which names the same property.
+CORS_ORIGIN_KEY = r'''(?:origin|"origin"|'origin'|\[[ \t]*(?:"origin"|'origin'|`origin`)[ \t]*\])'''
+class ParenValueKey:
+    """Matches a top-level origin key whose value is a given literal, also when
+    the literal is wrapped in transparent parentheses (origin: ("*")).
+
+    A wrapped value counts only when exactly as many closing parentheses follow
+    it, so a comma expression (origin: ("*", allowList)) is not the literal
+    itself. The value (wrapped or not) must also end the property: only a
+    comma, the closing brace or the end of the text may follow it, so a member
+    access (origin: ("*").slice(1)), an operator (origin: (true) && allowList)
+    or a conditional (origin: true ? allowList : false) is not the literal."""
+
+    PREFIX = re.compile(CORS_ORIGIN_KEY + r'[ \t]*:[ \t]*')
+    # A bare key with identifier escapes, such as or\u0069gin, that JavaScript
+    # reads as origin.
+    ESCAPED_PREFIX = re.compile(r'(?P<ident>' + ESCAPED_IDENT + r')[ \t]*:[ \t]*')
+    SPACE = re.compile(r'[ \t]*')
+    TRAIL = re.compile('[ \t\r\n\u2028\u2029]*')
+
+    def __init__(self, value: str) -> None:
+        self.value = re.compile(value)
+
+    def match(self, text: str, pos: int = 0) -> bool:
+        prefix = self.PREFIX.match(text, pos)
+        if not prefix:
+            prefix = self.ESCAPED_PREFIX.match(text, pos)
+            if not prefix or decoded_identifier(prefix.group('ident')) != 'origin':
+                return False
+        index = prefix.end()
+        wrappers = 0
+        while index < len(text) and text[index] == '(':
+            wrappers += 1
+            index = self.SPACE.match(text, index + 1).end()
+        value = self.value.match(text, index)
+        if not value:
+            return False
+        index = value.end()
+        for _ in range(wrappers):
+            index = self.SPACE.match(text, index).end()
+            if index >= len(text) or text[index] != ')':
+                return False
+            index += 1
+        # Line breaks may sit before the comma or brace (or before the end of
+        # a call that is cut at the end of the text).
+        index = self.TRAIL.match(text, index).end()
+        return index >= len(text) or text[index] in ',}'
+
+
+# A top-level origin: true property in a cors options literal.
+CORS_ORIGIN_TRUE_KEY = ParenValueKey(r'true(?![A-Za-z0-9_$])')
+
+
+def _js_call_argument(line: str, open_paren: int) -> str:
+    """Return the text inside the balanced call parentheses that start at open_paren.
+
+    Brackets inside string literals are skipped. An unbalanced call (the
+    arguments continue on a later line) returns the rest of the line.
+    """
+    depth = 0
+    quote = ''
+    index = open_paren
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == '\\':
+                index += 2
+                continue
+            if char == quote:
+                quote = ''
+        elif char in '"\'`':
+            quote = char
+        elif char == '/' and regex_literal_end(line, index) is not None:
+            index = regex_literal_end(line, index)
+            continue
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+            if depth == 0:
+                return line[open_paren + 1:index]
+        index += 1
+    return line[open_paren + 1:]
+
+
+# A top-level origin: "*" property in a cors options literal.
+CORS_ORIGIN_STAR_KEY = ParenValueKey(r'''(?:"\*"|'\*')''')
+
+
+def cors_origin_true(line: str, js: bool) -> bool:
+    """True when a cors(...) call on this line passes an object literal whose
+    own top-level origin property is true (reflect every request Origin).
+
+    Only the object literal passed directly to the matched cors call counts, so
+    an unrelated or nested origin: true (metadata objects, sibling statements)
+    is not reported.
+    """
+    return cors_option(line, js, CORS_ORIGIN_TRUE_KEY)
+
+
+def cors_origin_star(line: str, js: bool) -> bool:
+    """True when the object literal passed to a cors(...) call on this line has
+    a top-level origin: "*" property. An origin: "*" in an unrelated object
+    (metadata next to cors({origin: allowList})) is not reported."""
+    return cors_option(line, js, CORS_ORIGIN_STAR_KEY)
+
+
+# A cors call whose name and opening parenthesis may be on different lines.
+MULTILINE_CORS_CALL = re.compile(r'(?P<name>cors)[ \t\r\n\u2028\u2029]*\(')
+# The longest multiline cors call that is read; a longer call is cut there.
+CORS_CALL_LIMIT = 65536
+
+
+def multiline_cors_wildcard(scan_text: str, js: bool) -> List[int]:
+    """Return the offsets of cors calls that span more than one line and
+    allow every origin (cors(), cors({}), in JavaScript cors(null),
+    cors(undefined) or cors(void 0), origin: "*" or origin: true at the
+    top level of the options object).
+
+    Formatters often write cors({\n  origin: "*"\n}), which the per-line
+    check cannot see. The call is joined onto one line (line breaks become
+    spaces, so offsets in the joined text do not matter) and given to the
+    same checks. A call is read up to its balanced closing parenthesis. A
+    nested cors call inside it is checked by itself and stands in the outer
+    call as the placeholder 0, so cors({ m: cors({origin: x}), origin: "*" })
+    still reports the outer call. The calls are read from last to first, so
+    each nested call is already measured and is skipped in one step; every
+    character is read by one call only and the work stays linear in the file
+    size. A nested call that is not closed, or one inside a string, cuts the
+    outer call there, and no call is read past CORS_CALL_LIMIT characters."""
+    calls = list(bounded_name_matches(MULTILINE_CORS_CALL.pattern, scan_text, js))
+    by_start = {call.start(): index for index, call in enumerate(calls)}
+    closes = [None] * len(calls)  # type: List[Optional[int]]
+    multiline = [False] * len(calls)
+    found = [False] * len(calls)
+    for index in range(len(calls) - 1, -1, -1):
+        call = calls[index]
+        open_paren = call.end() - 1
+        limit = min(len(scan_text), open_paren + CORS_CALL_LIMIT)
+        pieces = []  # type: List[str]
+        spans = any(char in call.group() for char in '\r\n\u2028\u2029')
+        depth = 0
+        quote = ''
+        position = open_paren
+        piece_start = open_paren + 1
+        while position < limit:
+            nested = by_start.get(position) if position > call.start() else None
+            if nested is not None:
+                if quote or closes[nested] is None:
+                    break  # Cut here, as an unclosed call would be.
+                pieces.append(scan_text[piece_start:position])
+                pieces.append('0')
+                spans = spans or multiline[nested]
+                position = closes[nested] + 1
+                piece_start = position
+                continue
+            char = scan_text[position]
+            if char in '\r\n\u2028\u2029':
+                spans = True
+            if quote:
+                if char == '\\':
+                    position += 2
+                    continue
+                if char == quote:
+                    quote = ''
+            elif char in '"\'`':
+                quote = char
+            elif char == '/' and regex_literal_end(scan_text, position) is not None:
+                position = regex_literal_end(scan_text, position)
+                continue
+            elif char in '([{':
+                depth += 1
+            elif char in ')]}':
+                depth -= 1
+                if depth == 0:
+                    closes[index] = position
+                    break
+            position += 1
+        end = closes[index] if closes[index] is not None else min(position, limit)
+        pieces.append(scan_text[piece_start:end])
+        multiline[index] = spans
+        if not spans:
+            continue  # One line: the per-line check already saw it.
+        argument = ''.join(pieces)
+        # A cut call gets no closing parenthesis: its text simply ends, as an
+        # unbalanced call on one line does.
+        closer = ')' if closes[index] is not None else ''
+        joined = 'cors(' + re.sub(r'[\r\n\u2028\u2029]', ' ', argument) + closer
+        # Only a call that closes is known to be empty; a cut call has more
+        # arguments after the cut.
+        # cors(undefined), cors(null) and cors(void 0) merge the defaults too,
+        # also when a formatter puts the argument on its own line.
+        nullish = r'|undefined|null|void[ \t]+0' if js else ''
+        empty = closes[index] is not None and re.fullmatch(r'cors\([ \t]*(?:\{[ \t]*\}' + nullish + r')?[ \t]*\)', joined)
+        if empty or cors_option(joined, js, CORS_ORIGIN_STAR_KEY) or cors_option(joined, js, CORS_ORIGIN_TRUE_KEY) or cors_options_without_origin(joined, js):
+            found[index] = True
+    return [call.start() for index, call in enumerate(calls) if found[index]]
+
+
+def cors_option(line: str, js: bool, key: ParenValueKey) -> bool:
+    """True when a cors(...) call on this line passes an object literal whose
+    own top-level property matches key."""
+    for call in bounded_name_matches(r'(?P<name>cors)[ \t]*\(', line, js):
+        argument = _js_call_argument(line, call.end() - 1)
+        stripped = argument.lstrip()
+        # Transparent parentheses (cors(({ origin: "*" }))) pass the same
+        # object literal, so peel them and require the matching closers later.
+        wrappers = 0
+        while stripped.startswith('('):
+            wrappers += 1
+            stripped = stripped[1:].lstrip()
+        if not stripped.startswith('{'):
+            continue
+        if wrappers and not _closed_by_wrappers(stripped, wrappers):
+            continue
+        depth = 0
+        quote = ''
+        index = 0
+        while index < len(stripped):
+            char = stripped[index]
+            if quote:
+                if char == '\\':
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = ''
+                index += 1
+                continue
+            if depth == 1 and not identifier_part(stripped[index - 1:index], js) and key.match(stripped, index):
+                return True
+            if char in '"\'`':
+                quote = char
+            elif char == '/' and regex_literal_end(stripped, index) is not None:
+                index = regex_literal_end(stripped, index)
+                continue
+            elif char in '([{':
+                depth += 1
+            elif char in ')]}':
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+    return False
+
+
+# The start of a top-level property that names origin: a bare, quoted or
+# computed string-literal key, a shorthand property ({ origin }), or a method,
+# getter or setter with that name.
+CORS_ORIGIN_PROPERTY = re.compile(
+    r'''(?:(?:get|set|async|static)[ \t]+)?\*?[ \t]*(?:origin|"origin"|'origin'|`origin`|\[[ \t]*(?:"origin"|'origin'|`origin`)[ \t]*\])(?![A-Za-z0-9_$\u200c\u200d])''')
+
+
+def cors_options_without_origin(line: str, js: bool) -> bool:
+    """True when a JavaScript cors(...) call on this line passes a closed object
+    literal with no top-level origin property, such as cors({credentials: true}).
+
+    The cors middleware merges its defaults, so a missing origin key keeps the
+    default origin "*". The literal must close on the text given and be the
+    whole first argument (after transparent parentheses). A spread (...opts)
+    or a computed key that is not the string literal "origin" may supply an
+    origin, so such an object is not reported."""
+    if not js:
+        return False
+    for call in bounded_name_matches(r'(?P<name>cors)[ \t]*\(', line, js):
+        argument = _js_call_argument(line, call.end() - 1)
+        stripped = argument.lstrip()
+        wrappers = 0
+        while stripped.startswith('('):
+            wrappers += 1
+            stripped = stripped[1:].lstrip()
+        if not stripped.startswith('{'):
+            continue
+        properties = _top_level_properties(stripped)
+        if properties is None or not properties:
+            continue  # Not closed here, or empty (the empty check covers it).
+        # TypeScript assertions (as T, satisfies T, a non-null !) are erased at
+        # runtime, so they may follow the literal or any wrapper parenthesis.
+        rest = _skip_ts_assertions(stripped[properties[-1][1] + 1:])
+        for _ in range(wrappers):
+            if rest is None:
+                break
+            rest = rest.lstrip()
+            if not rest.startswith(')'):
+                rest = None
+                break
+            rest = _skip_ts_assertions(rest[1:])
+        if rest is None:
+            continue
+        rest = rest.lstrip()
+        # Only the end of the cors argument or the next argument may follow.
+        if rest and not rest.startswith(','):
+            continue
+        unknown = False
+        named = False
+        for text, _ in properties[:-1]:
+            text = _decode_property_key(text.strip())
+            if text is None:
+                unknown = True  # An escaped key that cannot be decoded exactly.
+                continue
+            if not text:
+                continue
+            if text.startswith('...') or (text.startswith('[') and not CORS_ORIGIN_PROPERTY.match(text)):
+                unknown = True
+            elif CORS_ORIGIN_PROPERTY.match(text):
+                named = True
+        if not unknown and not named:
+            return True
+    return False
+
+
+# The key at the start of a property text: an optional get/set/async/static
+# prefix or generator star, an optional computed-key bracket, and then a
+# quoted key or an identifier that may contain \uHHHH or \u{H...} escapes.
+_PROPERTY_KEY = re.compile(
+    r'''(?P<pre>(?:(?:get|set|async|static)[ \t]+)?\*?[ \t]*(?:\[[ \t]*)?)'''
+    r'''(?:(?P<quote>["'`])(?P<body>(?:\\.|(?!(?P=quote)).)*)(?P=quote)'''
+    r'''|(?P<ident>(?:[A-Za-z0-9_$\u200c\u200d]|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\})+))''', re.S)
+
+
+def _decode_property_key(text: str) -> Optional[str]:
+    """Return the property text with its key escapes decoded, so that
+    or\\u0069gin or "\\x6frigin" reads as origin. Text whose key has no
+    backslash is returned unchanged. Returns None when the key holds an
+    escape that cannot be decoded exactly; the caller treats it as unknown."""
+    match = _PROPERTY_KEY.match(text)
+    if match is None:
+        return None if '\\' in text.split(':', 1)[0] else text
+    if '\\' not in match.group() and not text[match.end():match.end() + 1] == '\\':
+        return text
+    if text[match.end():match.end() + 1] == '\\':
+        return None  # An identifier escape other than \\u is not valid.
+    raw = match.group('body') if match.group('quote') else match.group('ident')
+    value = js_string_value(raw)
+    if value is None:
+        return None
+    quote = match.group('quote') or ''
+    return match.group('pre') + quote + value + quote + text[match.end():]
+
+
+# A TypeScript type assertion keyword (x as T, x satisfies T).
+_TS_ASSERTION = re.compile(r'(?:as|satisfies)(?![A-Za-z0-9_$\u200c\u200d])')
+
+
+def _skip_ts_assertions(rest: str) -> Optional[str]:
+    """Skip TypeScript assertions at the start of rest: a non-null ! (not
+    !=), or as T / satisfies T, repeated. Returns the text after them, or
+    None when a type cannot be read up to the end of the expression."""
+    while True:
+        rest = rest.lstrip()
+        if rest.startswith('!') and not rest.startswith('!='):
+            rest = rest[1:]
+            continue
+        match = _TS_ASSERTION.match(rest)
+        if match is None:
+            return rest
+        after = _skip_ts_type(rest[match.end():])
+        if after is None:
+            return None
+        rest = after
+
+
+def _skip_ts_type(text: str) -> Optional[str]:
+    """Return the text after the TypeScript type at the start of text. The type
+    ends at a top-level comma, closing parenthesis, semicolon or a logical
+    operator (&&, ||, ??, ?). Returns None for an empty or unbalanced type."""
+    depth = 0
+    quote = ''
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == '\\':
+                index += 2
+                continue
+            if char == quote:
+                quote = ''
+        elif char in '"\'`':
+            quote = char
+        elif text.startswith('=>', index):
+            index += 2
+            continue
+        elif char in '([{<':
+            depth += 1
+        elif char in ')]}>':
+            if depth == 0:
+                if char != ')':
+                    return None
+                break
+            depth -= 1
+        elif depth == 0 and (char in ',;?' or text.startswith('&&', index) or text.startswith('||', index)):
+            break
+        index += 1
+    if quote or depth or not text[:index].strip():
+        return None
+    return text[index:]
+
+
+def _top_level_properties(stripped: str) -> Optional[List[Tuple[str, int]]]:
+    """Split the object literal at the start of stripped into its top-level
+    property texts. Each entry is (text, end offset); a final ('', close)
+    entry gives the offset of the closing brace. Returns None when the
+    object does not close in the text. An object with no properties
+    returns an empty list."""
+    depth = 0
+    quote = ''
+    index = 0
+    start = 1
+    parts = []  # type: List[Tuple[str, int]]
+    while index < len(stripped):
+        char = stripped[index]
+        if quote:
+            if char == '\\':
+                index += 2
+                continue
+            if char == quote:
+                quote = ''
+        elif char in '"\'`':
+            quote = char
+        elif char == '/' and regex_literal_end(stripped, index) is not None:
+            index = regex_literal_end(stripped, index)
+            continue
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+            if depth == 0:
+                if not stripped[1:index].strip():
+                    return []
+                parts.append((stripped[start:index], index))
+                parts.append(('', index))
+                return parts
+        elif char == ',' and depth == 1:
+            parts.append((stripped[start:index], index))
+            start = index + 1
+        index += 1
+    return None
+
+
+def _closed_by_wrappers(stripped: str, wrappers: int) -> bool:
+    """True when the object literal at the start of stripped is followed only by
+    the given number of closing parentheses (with optional spaces), so the
+    parentheses are transparent and not a comma expression or member access.
+    An object that continues on a later line cannot be checked here, so it
+    stays in scope like an unwrapped multi-line literal."""
+    depth = 0
+    quote = ''
+    index = 0
+    while index < len(stripped):
+        char = stripped[index]
+        if quote:
+            if char == '\\':
+                index += 2
+                continue
+            if char == quote:
+                quote = ''
+        elif char in '"\'`':
+            quote = char
+        elif char == '/' and regex_literal_end(stripped, index) is not None:
+            index = regex_literal_end(stripped, index)
+            continue
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+            if depth == 0:
+                rest = stripped[index + 1:]
+                for _ in range(wrappers):
+                    rest = rest.lstrip()
+                    if not rest.startswith(')'):
+                        return False
+                    rest = rest[1:]
+                # Only the end of the cors argument or the next argument may follow.
+                rest = rest.lstrip()
+                return not rest or rest.startswith(',')
+        index += 1
+    return True
+
+
+# JavaScript and Python allow spaces and tabs around a member-access dot
+# (req . headers . host). Collapse them so formatting cannot hide a Host read.
+MEMBER_DOT_SPACING = re.compile(r'[ \t]*\.[ \t]*(?=[A-Za-z_$])')
+# JavaScript optional chaining (req?.headers.host, req.headers?.["host"],
+# req?.get?.("host")) reads the same Host header as plain member access.
+# A digit after ?. is a ternary with a decimal literal, not a chain.
+OPTIONAL_CHAIN = re.compile(r'[ \t]*\?\.[ \t]*(?=([A-Za-z_$\[(]))')
+
+
+def host_reference(line: str, js: bool) -> bool:
+    if js:
+        line = OPTIONAL_CHAIN.sub(lambda match: '.' if match.group(1) not in '[(' else '', line)
+    line = MEMBER_DOT_SPACING.sub('.', line)
+    for token in HOST_TOKENS:
+        start = line.find(token)
+        while start >= 0:
+            end = start + len(token)
+            if not identifier_part(line[start - 1:start] if start else '', js) and not (identifier_part(line[end - 1:end], js) and identifier_part(line[end:end + 1], js)):
+                return True
+            start = line.find(token, start + 1)
+    patterns = (HOST_HEADER, EXPRESS_HOST_ACCESSOR) if js else (HOST_HEADER,)
+    for match in (m for pattern in patterns for m in pattern.finditer(line)):
+        start, end = match.span()
+        if not identifier_part(line[start - 1:start] if start else '', js) and not (identifier_part(line[end - 1:end], js) and identifier_part(line[end:end + 1], js)):
+            return True
+    return False
+
+
+# Builtins whose result holds the elements of their first argument.
+VALUE_CONVERSIONS = frozenset(('list', 'tuple', 'set', 'frozenset', 'sorted', 'reversed'))
+
+
+STATIC_STRING_LIMIT = 4096
+# Folding state for a static string longer than STATIC_STRING_LIMIT.
+_OVER_LIMIT = object()
+
+
+def static_string(node: ast.AST) -> Optional[str]:
+    """The str value of a statically constructed string expression, or None.
+
+    Folds str constants, f-strings with no replacement fields, + of two
+    static strings and * of a static string by an int constant on either
+    side ("*" * 2 and 2 * "*" are both "**"). The walk is
+    iterative, for + and * alike, so deep chains do not hit the recursion
+    limit. A folded value longer than STATIC_STRING_LIMIT characters is None,
+    so a chain of repetitions cannot build an unbounded string. While folding,
+    an over-limit value is kept as a distinct state, not as None: a later * 0
+    still folds it to the empty string, as Python does.
+    """
+    stack = [(node, False)]
+    values: list = []
+    while stack:
+        current, ready = stack.pop()
+        if ready:
+            if isinstance(current.op, ast.Add):
+                right, left = values.pop(), values.pop()
+                if left is None or right is None:
+                    folded = None
+                elif left is _OVER_LIMIT or right is _OVER_LIMIT:
+                    folded = _OVER_LIMIT
+                else:
+                    folded = left + right
+            else:
+                text, count = values.pop(), _repeat_count(current)[1].value
+                if text is None:
+                    folded = None
+                elif count == 0:
+                    folded = ''
+                elif text is _OVER_LIMIT:
+                    folded = _OVER_LIMIT
+                else:
+                    folded = text * count if len(text) * count <= STATIC_STRING_LIMIT else _OVER_LIMIT
+            if isinstance(folded, str) and len(folded) > STATIC_STRING_LIMIT:
+                folded = _OVER_LIMIT
+            values.append(folded)
+        elif isinstance(current, ast.Constant):
+            values.append(current.value if isinstance(current.value, str) else None)
+        elif isinstance(current, ast.JoinedStr):
+            parts = current.values
+            values.append(''.join(part.value for part in parts)
+                          if all(isinstance(part, ast.Constant) and isinstance(part.value, str) for part in parts)
+                          else None)
+        elif isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            stack.append((current, True))
+            stack.append((current.right, False))
+            stack.append((current.left, False))
+        elif _repeat_count(current) is not None:
+            stack.append((current, True))
+            stack.append((_repeat_count(current)[0], False))
+        else:
+            values.append(None)
+    return values[0] if values and values[0] is not _OVER_LIMIT else None
+
+
+def _alias_ended(body: str) -> bool:
+    """True when a type alias body has a line break that ends the alias
+    statement without a semicolon (see _ALIAS_LINE_END)."""
+    for match in _ALIAS_LINE_END.finditer(body):
+        if match.group(1) not in _TYPE_CONTINUE_WORDS:
+            return True
+    return False
+
+
+def _repeat_count(node: ast.AST) -> Optional[Tuple[ast.AST, ast.Constant]]:
+    """(text operand, count) for a * whose one side is an int constant from 0
+    to 64 or a bool ("*" * 2, 2 * "*", "*" * True), or None. Python counts
+    True as 1 and False as 0. The right side is tried first."""
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
+        return None
+    for text, count in ((node.left, node.right), (node.right, node.left)):
+        if isinstance(count, ast.Constant) and type(count.value) in (int, bool) and 0 <= count.value <= 64:
+            return text, count
+    return None
+
+
+def _non_positive_count(node: ast.AST) -> bool:
+    """True when node is a literal repeat count of zero or less (0, False, -1)."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return (isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, bool))
+    return isinstance(node, ast.Constant) and type(node.value) in (int, bool) and node.value <= 0
+
+
+def wildcard_origin_value(value: ast.AST) -> bool:
+    # Follow only the positions that become the value: a conditional's
+    # branches, the operands of or/and, the elements of a list, tuple or set
+    # (also through +, *, indexing and list()/tuple()-style conversions), and
+    # the element of a comprehension. A "*" used
+    # elsewhere (a comparison, a call argument, a comprehension's input or
+    # filter) is not the value itself.
+    #
+    # Starlette tests `"*" in allow_origins`. In a collection that is an
+    # element test, so only an element equal to "*" allows every origin. For
+    # a scalar string it is a substring test, so any string value containing
+    # "*" allows every origin. A statically constructed string keeps every
+    # literal piece: f-string text, both operands of +, the template of %
+    # formatting and of str.format(). The walk is iterative.
+    pending = [(value, False)]
+    while pending:
+        node, element = pending.pop()
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str) and (node.value == '*' if element else '*' in node.value):
+                return True
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            pending.extend((item, True) for item in node.elts)
+        elif isinstance(node, ast.Starred):
+            pending.append((node.value, False))
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            pending.append((node.elt, True))
+        elif isinstance(node, ast.IfExp):
+            pending.extend(((node.body, element), (node.orelse, element)))
+        elif isinstance(node, ast.BoolOp):
+            pending.extend((item, element) for item in node.values)
+        elif isinstance(node, ast.JoinedStr):
+            parts = node.values
+            if element:
+                if all(isinstance(part, ast.Constant) for part in parts) and \
+                        ''.join(str(part.value) for part in parts) == '*':
+                    return True
+            else:
+                pending.extend((part, False) for part in parts if isinstance(part, ast.Constant))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)) and element:
+            # An element built by + or * is one string: "*" + ".example.com"
+            # is "*.example.com" and "*" * 2 is "**", which are not the
+            # wildcard element ("*" * 1 is). Test the folded value; an
+            # element that is not static ("*" * n) is not followed.
+            if static_string(node) == '*':
+                return True
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pending.extend(((node.left, element), (node.right, element)))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            # ["*"] * 2 repeats the elements; a scalar "*" * 2 repeats the
+            # text, which still contains "*". A count of zero or less ("*" * 0, ["*"] * 0, False * ["*"]) gives
+            # an empty value, which holds no wildcard.
+            if any(_non_positive_count(side) for side in (node.left, node.right)):
+                continue
+            pending.extend(((node.left, element), (node.right, element)))
+        elif isinstance(node, ast.Subscript):
+            # An index or slice keeps elements of the value: (["*"])[0:1].
+            pending.append((node.value, element))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+              and node.func.id in VALUE_CONVERSIONS and node.args):
+            # list(["*"]) holds the same elements. Other calls are not followed.
+            pending.append((node.args[0], element))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and not element:
+            pending.append((node.left, False))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == 'format' and not element):
+            pending.append((node.func.value, False))
+    return False
+
+
+def wildcard_origin_line(line: str, js: bool = False) -> bool:
+    assignments = list(bounded_name_matches(r'(?P<name>allow_origins)[ \t]*=', line, js))
+    for index, assignment in enumerate(assignments):
+        end = assignments[index + 1].start() if index + 1 < len(assignments) else len(line)
+        if wildcard_origin_expression(line[assignment.end():end], js):
+            return True
+    return False
+
+
+def wildcard_origin_expression(source: str, js: bool) -> bool:
+    # Stop at a delimiter outside strings and brackets. This is linear in line size.
+    depth = 0
+    quote = ''
+    escaped = False
+    for i, char in enumerate(source):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == quote:
+                quote = ''
+        elif char in "\"'":
+            quote = char
+        elif char in '[({':
+            depth += 1
+        elif char in '])}':
+            if depth == 0:
+                source = source[:i]
+                break
+            depth -= 1
+        elif depth == 0 and char in ',;':
+            source = source[:i]
+            break
+    if js:
+        # Masked JS string literals are single @ tokens; translate common
+        # fallback operators before parsing this bounded expression.
+        source = source.replace('@', '\"masked\"').replace('||', ' or ').replace('&&', ' and ').replace('??', ' or ')
+    try:
+        return wildcard_origin_value(ast.parse(source.strip(), mode='eval').body)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # Keep obvious wildcard elements when the source expression uses syntax
+        # outside Python, including JavaScript ternaries and TS assertions.
+        return bool(re.search(r'''(?:\[|,)[ \t]*(["'])\*\1[ \t]*(?:,|\])''', source) or
+                    re.fullmatch(r'''[ \t]*(["'])[^"'\\]*\*[^"'\\]*\1[ \t]*''', source))
+
+
+REGEX_PREFIX_WORDS = frozenset(('return', 'case', 'throw', 'else', 'yield', 'await', 'typeof',
+                                'of', 'in', 'instanceof', 'delete', 'void', 'new', 'do', 'extends', 'default'))
+
+
+def js_code_only(text: str, slash_offsets: Optional[List[int]] = None, literal_spans: Optional[List[tuple]] = None, literal_starts: Optional[List[int]] = None) -> str:
+    """Mask comments and string literals for conservative guard detection."""
+    result = list(text)
+    state = 'code'
+    quote = ''
+    quote_start = None
+    regex_class = False
+    last_char = ''
+    last_word = ''
+    last_word_property = False
+    word = ''
+    word_property = False
+    parens = []  # type: List[tuple[bool, int]]
+    last_paren_start = None  # type: int | None
+    braces = []  # type: List[bool]
+    after_control = False
+    template_expressions = []  # type: List[int]
+    i = 0
+    if text.startswith('#!'):
+        # JavaScript hashbangs are comments only at the start of a source file.
+        while i < len(text) and text[i] not in '\r\n\u2028\u2029':
+            result[i] = ' '
+            i += 1
+    while i < len(text):
+        char = text[i]
+        following = text[i + 1] if i + 1 < len(text) else ''
+        if state == 'code':
+            if char.isspace():
+                if word:
+                    last_word, word = word, ''
+                    last_word_property = word_property
+                i += 1
+                continue
+            if char.isalnum() or char in '_$':
+                if not word:
+                    word_property = last_char == '.'
+                if len(word) < 11:
+                    word += char
+                last_char = char
+                after_control = False
+                i += 1
+                continue
+            previous_word = word or last_word
+            previous_property = word_property if word else last_word_property
+            if word:
+                last_word = word
+                last_word_property = word_property
+            word = ''
+            if char == '/' and following in ('/', '*'):
+                state = 'line' if following == '/' else 'block'
+                result[i] = result[i + 1] = ' '
+                i += 2
+                continue
+            if char in '+-' and following == char:
+                is_postfix = bool(last_char and (last_char.isalnum() or last_char in '_$)]}'))
+                last_char, last_word = ('v' if is_postfix else char), ''
+                after_control = False
+                i += 2
+                continue
+            if (char == '!' and following != '=' and not after_control and previous_word not in REGEX_PREFIX_WORDS
+                    and last_char and (last_char.isalnum() or last_char in '_$)]}')):
+                # A TypeScript non-null assertion ends an expression.
+                last_char, last_word = 'v', ''
+                after_control = False
+                i += 1
+                continue
+            if char == '/':
+                if slash_offsets is not None and not slash_offsets:
+                    slash_offsets.append(i)
+                if (not last_char or last_char in '=(:,[!&|?{};+-*/%^~<>'
+                        or after_control
+                        or (previous_word in REGEX_PREFIX_WORDS and not previous_property)):
+                    state = 'regex'
+                    regex_class = False
+                    result[i] = ' '
+                    last_char, last_word = 'v', ''
+                    after_control = False
+                    i += 1
+                    continue
+            if char == '(':
+                parens.append((not previous_property and previous_word in ('if', 'while', 'for', 'with', 'switch', 'catch'), i))
+                after_control = False
+            elif char == ')':
+                after_control, last_paren_start = parens.pop() if parens else (False, None)
+            else:
+                after_control = False
+            closed_object = False
+            if template_expressions and char == '{':
+                template_expressions[-1] += 1
+            elif template_expressions and char == '}':
+                template_expressions[-1] -= 1
+                if template_expressions[-1] == 0:
+                    template_expressions.pop()
+                    state, quote = 'string', '`'
+                    quote_start = None
+                    result[i] = ' '
+                    last_char, last_word = 'v', ''
+                    i += 1
+                    continue
+            if char == '{':
+                # Function expressions finish as values, unlike function declarations.
+                preceding = ''.join(result[max(0, i - 512):i])
+                function_prefix = (''.join(result[max(0, last_paren_start - 512):last_paren_start])
+                                   if last_char == ')' and last_paren_start is not None else '')
+                function_expr = bool(re.search(
+                    r'(?:[=(:,]|\breturn\b)\s*(?:async\s+)?function(?:\s*\*\s*(?:[A-Za-z_$][\w$]*)?|\s+[A-Za-z_$][\w$]*)?\s*$',
+                    function_prefix))
+                class_expr = bool(re.search(
+                    r'(?:[=(:,]|\breturn\b)\s*class(?:\s+[A-Za-z_$][\w$]*)?(?:\s+extends\s+[^;{}]+)?\s*$', preceding))
+                braces.append(bool(last_char and last_char in '=([,:?') or previous_word in ('return', 'yield') or function_expr or class_expr)
+            elif char == '}':
+                closed_object = braces.pop() if braces else False
+            if char in ("'", '"', '`'):
+                state, quote = 'string', char
+                quote_start = i
+                if literal_starts is not None:
+                    literal_starts.append(i)
+                result[i] = ' '
+                last_char, last_word = 'v', ''
+            else:
+                last_char, last_word = ('v' if closed_object else char), ''
+        elif state == 'line':
+            if char in '\r\n\u2028\u2029':
+                state = 'code'
+            else:
+                result[i] = ' '
+        elif state == 'block':
+            if char == '*' and following == '/':
+                result[i] = result[i + 1] = ' '
+                state = 'code'
+                i += 2
+                continue
+            if char not in '\r\n':
+                result[i] = ' '
+        elif state == 'regex':
+            if char in '\r\n\u2028\u2029':
+                state = 'code'
+            elif char == '\\' and following:
+                result[i] = ' '
+                if following not in '\r\n':
+                    result[i + 1] = ' '
+                i += 2
+                continue
+            else:
+                result[i] = ' '
+                if char == '[':
+                    regex_class = True
+                elif char == ']' and regex_class:
+                    regex_class = False
+                elif char == '/' and not regex_class:
+                    state = 'code'
+        else:
+            if quote == '`' and char == '$' and following == '{':
+                result[i] = result[i + 1] = ' '
+                template_expressions.append(1)
+                state = 'code'
+                last_char, last_word, word = '', '', ''
+                i += 2
+                continue
+            if char == '\\' and following:
+                result[i] = ' '
+                if following not in '\r\n':
+                    result[i + 1] = ' '
+                i += 2
+                continue
+            if char not in '\r\n':
+                result[i] = ' '
+            if char == quote:
+                if literal_spans is not None and quote_start is not None and quote in ("'", '"', '`'):
+                    literal_spans.append((quote_start, i + 1))
+                state = 'code'
+        i += 1
+    return ''.join(result)
+
+
+def python_code_only(text: str, literal_spans: Optional[List[tuple]] = None) -> str:
+    """Mask comments and ordinary strings, but keep uncertain f-strings raw."""
+    result = list(text)
+    # Tokenize universal newlines, then map each row back to the original
+    # source offset. This preserves CRLF after explicit line continuations.
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n')
+    starts = [0] + [match.end() for match in re.finditer(r'\r\n|\r|\n', text)]
+    try:
+        fstring_depth = 0
+        fstring_start = None  # type: Optional[tuple]
+        fstring_constant = False
+        for token in tokenize.generate_tokens(io.StringIO(normalized).readline):
+            if token.type == getattr(tokenize, 'FSTRING_START', -1):
+                if not fstring_depth:
+                    fstring_start, fstring_constant = token.start, True
+                else:
+                    fstring_constant = False
+                fstring_depth += 1
+                continue
+            if token.type == getattr(tokenize, 'FSTRING_END', -1):
+                fstring_depth -= 1
+                if fstring_depth or not fstring_constant or fstring_start is None:
+                    continue
+                # Python 3.12+: an f-string with no replacement field, such
+                # as f"0.0.0.0", is a constant; read it as a plain literal.
+                token = tokenize.TokenInfo(tokenize.STRING, '', fstring_start, token.end, token.line)
+            elif fstring_depth:
+                if token.type != getattr(tokenize, 'FSTRING_MIDDLE', -1) or '{' in token.string or '}' in token.string:
+                    fstring_constant = False
+                continue
+            if token.type == tokenize.ERRORTOKEN and not token.string.isspace():
+                if literal_spans is not None:
+                    literal_spans.clear()
+                return text
+            if token.type not in (tokenize.STRING, tokenize.COMMENT):
+                continue
+            start = starts[token.start[0] - 1] + token.start[1]
+            end = starts[token.end[0] - 1] + token.end[1]
+            source = text[start:end].replace('\r\n', '\n').replace('\r', '\n')
+            if token.type == tokenize.STRING:
+                prefix = re.match(r"(?i)[rubf]*", source).group(0)
+                if 'f' in prefix.lower():
+                    # An f-string with a replacement field stays raw. One
+                    # without braces is a constant, like the plain literal.
+                    if '{' in source or '}' in source:
+                        continue
+                    source = prefix.replace('f', '').replace('F', '') + source[len(prefix):]
+            if token.type == tokenize.STRING and literal_spans is not None:
+                try:
+                    value = ast.literal_eval(source)
+                except (SyntaxError, ValueError, RecursionError, MemoryError):
+                    value = None
+                literal_spans.append((start, end, value))
+            for i in range(start, end):
+                if text[i] not in '\r\n':
+                    result[i] = ' '
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        if literal_spans is not None:
+            literal_spans.clear()
+        return text
+    return ''.join(result)
+
+
+def js_listen_defaults(line: str, original: Optional[str] = None) -> tuple:
+    """Detect simple Node listen overloads; return (wildcard, uncertain)."""
+    wildcard = uncertain = False
+    recognized = set()  # type: set
+    pattern = LISTEN_REF + r'[ \t]*\([ \t]*(?P<port>[A-Za-z_$][A-Za-z0-9_.$]*|[0-9]+|["\'][0-9]+["\'])[ \t]*(?P<next>\)|,)'
+    for match in re.finditer(pattern, line):
+        recognized.add(match.start())
+        port = match.group('port')
+        # Quoted digit strings are TCP ports, not IPC paths: Node's net module
+        # treats a string as a pipe name only when Number(value) >= 0 fails,
+        # so listen("3000") binds TCP port 3000 on every interface.
+        numeric = bool(re.fullmatch(r'[0-9]+|["\'][0-9]+["\']', port))
+        if not numeric:
+            uncertain = True  # A variable may hold an options object or IPC path.
+        omitted = match.group('next') == ')'
+        if not omitted:
+            rest = line[match.end():]
+            omitted = bool(re.match(r'[ \t]*(?:null|undefined|[0-9]+)[ \t]*[,)]', rest)
+                           or re.match(r'[ \t]*(?:(?:async[ \t]+)?function\b|(?:async[ \t]+)?(?:\([^()]*\)|[A-Za-z_$][\w$]*)[ \t]*=>)', rest))
+            if not omitted:
+                if re.match(r"[ \t]*(?:''|\"\")[ \t]*[,)]", rest):
+                    if numeric:
+                        wildcard = True
+                    else:
+                        uncertain = True
+                elif numeric and re.match(r'[ \t]*' + BIND + r'[ \t]*[,)]', rest):
+                    wildcard = True
+                elif not re.match(r'[ \t]*' + LOCAL + r'[ \t]*[,)]', rest):
+                    uncertain = True  # An expression may be a callback or host.
+        if omitted:
+            if numeric:
+                wildcard = True
+            else:
+                uncertain = True  # A variable could be a TCP port or IPC path.
+    # More complex port expressions and options objects need a conservative
+    # fallback. Literal Unix socket paths remain outside TCP host checks.
+    for call in re.finditer(LISTEN_REF + r'[ \t]*\(', line):
+        if call.start() in recognized:
+            continue
+        tail = line[call.end():].lstrip()
+        if tail.startswith('@'):
+            raw_tail = (original or line)[call.end():].lstrip()
+            # Only clearly path-shaped, fixed strings are known IPC paths.
+            if re.match(r"[\"'](?:/|\./|\.\./)[^\"'\\]*[\"'][ \t]*[,)]", raw_tail):
+                continue
+            uncertain = True
+            continue
+        if re.match(r"[\"'](?:/|\./|\.\./)[^\"'\\]*[\"'][ \t]*[,)]", tail):
+            continue
+        options = re.match(r'\{([^{}]*)\}', tail)
+        if options:
+            if not re.match(r'[ \t]*(?:,|\))', tail[options.end():]):
+                uncertain = True
+                continue
+            body = options.group(1)
+            has_host = bool(re.search(r"(?:\bhost\b|[\"']host[\"'])[ \t]*:", body))
+            has_path = bool(re.search(r"(?:\bpath\b|[\"']path[\"'])[ \t]*:", body))
+            has_port = bool(re.search(r"(?:\bport\b|[\"']port[\"'])[ \t]*:", body))
+            shorthand_host = bool(re.search(r'(?:^|,)[ \t]*host[ \t]*(?:,|$)', body))
+            if has_port and not has_host and not has_path and not shorthand_host and '...' not in body and '[' not in body:
+                wildcard = True
+            elif (has_host and not shorthand_host and '...' not in body and '[' not in body
+                  and len(re.findall(r"(?:\bhost\b|[\"']host[\"'])[ \t]*:", body)) == 1
+                  and re.search(r"(?:\bhost\b|[\"']host[\"'])[ \t]*:[ \t]*" + LOCAL + r'[ \t]*(?:,|$)', body)):
+                continue
+            else:
+                uncertain = True
+        else:
+            uncertain = True
+    return wildcard, uncertain
+
+
+JS_SINGLE_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', 'v': '\v'}
+JS_LINE_TERMINATORS = '\r\n\u2028\u2029'
+
+
+def js_string_value(body: str) -> Optional[str]:
+    """Return the value of a JavaScript string or template literal body (the
+    text between its quotes), or None when it cannot be decoded exactly.
+
+    Handles \\xHH, \\uHHHH, \\u{H...}, single-character, identity and
+    legacy octal escapes, and line continuations. Linear in the body size."""
+    out = []  # type: List[str]
+    i = 0
+    n = len(body)
+    while i < n:
+        char = body[i]
+        if char != '\\':
+            out.append(char)
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None
+        nxt = body[i + 1]
+        if nxt in JS_LINE_TERMINATORS:
+            # A line continuation adds nothing; \\ CR LF is one terminator.
+            i += 3 if body[i + 1:i + 3] == '\r\n' else 2
+            continue
+        if nxt == 'x':
+            digits = body[i + 2:i + 4]
+            if len(digits) != 2 or not all(c in '0123456789abcdefABCDEF' for c in digits):
+                return None
+            out.append(chr(int(digits, 16)))
+            i += 4
+            continue
+        if nxt == 'u':
+            if body[i + 2:i + 3] == '{':
+                close = body.find('}', i + 3, i + 3 + 9)
+                digits = body[i + 3:close] if close >= 0 else ''
+                if not digits or not all(c in '0123456789abcdefABCDEF' for c in digits) or int(digits, 16) > 0x10FFFF:
+                    return None
+                out.append(chr(int(digits, 16)))
+                i = close + 1
+                continue
+            digits = body[i + 2:i + 6]
+            if len(digits) != 4 or not all(c in '0123456789abcdefABCDEF' for c in digits):
+                return None
+            out.append(chr(int(digits, 16)))
+            i += 6
+            continue
+        if nxt in '01234567':
+            # Legacy octal (sloppy mode): up to three digits, value <= 0o377.
+            j = i + 1
+            limit = i + 4 if nxt in '0123' else i + 3
+            while j < min(limit, n) and body[j] in '01234567':
+                j += 1
+            out.append(chr(int(body[i + 1:j], 8)))
+            i = j
+            continue
+        out.append(JS_SINGLE_ESCAPES.get(nxt, nxt))
+        i += 2
+    return ''.join(out)
+
+
+def classify_line(path: str, line_no: int, line: str) -> List[Finding]:
+    findings = []  # type: List[Finding]
+    js = path.lower().endswith(('.js', '.ts', '.mjs', '.cjs', '.mts', '.cts'))
+    if host_reference(line, js) and re.search(LOCAL_HEADER, line):
+        findings.append(Finding(path, line_no, 'host-header-as-peer', HOST_DETAIL))
+    allow = wildcard_origin_line(line, path.lower().endswith(('.js', '.ts', '.mjs', '.cjs', '.mts', '.cts')))
+    # Spaces or a masked comment may separate cors from its call parentheses.
+    # cors(undefined), cors(null) and cors(void 0) merge the defaults too.
+    nullish = r'|undefined|null|void[ \t]+0' if js else ''
+    empty = next(bounded_name_matches(r'(?P<name>cors)[ \t]*\([ \t]*(?:\{[ \t]*\}' + nullish + r')?[ \t]*\)', line, js), None)
+    # origin: true makes the cors middleware reflect every request Origin, so
+    # it permits any origin (and, unlike "*", also works with credentials).
+    if allow or empty or cors_origin_star(line, js) or cors_origin_true(line, js) or cors_options_without_origin(line, js):
+        findings.append(Finding(path, line_no, 'wildcard-cors', CORS_DETAIL))
+    host_assign = next(bounded_name_matches(r'(?P<name>host|HOST)[ \t]*[=:][ \t]*' + BIND, line, js), None)
+    default = next(bounded_name_matches(r'(?P<name>default)[ \t]*=.*' + BIND, line, js), None) and next(bounded_name_matches(r'(?P<name>host|HOST)', line, js), None)
+    # os.getenv and os.environ.get return the default when HOST is unset.
+    # Only that call's default argument (second positional or default=)
+    # counts; an all-interfaces literal elsewhere on the line does not.
+    getenv = re.search(r'''os[ \t]*\.[ \t]*(?:getenv|environ[ \t]*\.[ \t]*get)[ \t]*\([ \t]*(["'])HOST\1[ \t]*,[ \t]*'''
+                       r'''(?:default[ \t]*=[ \t]*)?''' + BIND + r'[ \t]*[,)]', line)
+    process = 'process.env.HOST' in line and ('||' in line or '??' in line) and re.search(BIND, line)
+    listen = re.search(r'''\.listen[ \t]*\([ \t]*(?:[A-Za-z_$][A-Za-z0-9_.$]*|[0-9]+|["'][0-9]+["'])[ \t]*,[ \t]*''' + BIND + r'[ \t]*[,)]', line)
+    empty_listen = re.search(r'''\.listen[ \t]*\([ \t]*(?:[0-9]+|["'][0-9]+["'])[ \t]*,[ \t]*(?:""|'')[ \t]*[,)]''', line)
+    if host_assign or default or getenv or process or listen or empty_listen:
+        findings.append(Finding(path, line_no, 'bind-all-default', BIND_DETAIL))
+    return findings
+
+
+RAW_RISK_VALUE = re.compile(r'localhost(?::[0-9]+)?|127\.0\.0\.1(?::[0-9]+)?|\[::1\](?::[0-9]+)?|::1|0\.0\.0\.0|::|\*|[0-9]*')
+RAW_LITERAL = re.compile(r'(["\'`])((?:[^\\\n]|\\.)*?)\1')
+
+
+def normalize_raw_literal(match: 're.Match[str]') -> str:
+    """Rewrite one same-line literal for the raw slash fallback.
+
+    A constant template or an escaped spelling (such as "\\x2a") whose value
+    is an exact static risk value becomes the plain double-quoted literal,
+    padded with spaces so later columns keep their offsets. Any other
+    literal, including one that cannot be decoded, is left unchanged."""
+    quote, body = match.group(1), match.group(2)
+    if quote == '`' and '${' in body:
+        return match.group(0)
+    value = js_string_value(body) if '\\' in body else body
+    if value is None or not RAW_RISK_VALUE.fullmatch(value):
+        return match.group(0)
+    if quote != '`' and value == body:
+        return match.group(0)
+    canonical = '"' + value + '"'
+    return canonical + ' ' * (len(match.group(0)) - len(canonical))
+
+
+# A whole bare identifier token in code, including identifier escapes.
+ESCAPED_IDENT_TOKEN = re.compile(r'(?<![A-Za-z0-9_$\u200c\u200d\\])' + ESCAPED_IDENT)
+
+
+def classify_file(path: str, text: str) -> List[Finding]:
+    findings = []  # type: List[Finding]
+    lower = path.lower()
+    js = lower.endswith(('.ts', '.js', '.mts', '.cts', '.mjs', '.cjs')) and not lower.endswith('.d.ts')
+    slashes = []  # type: List[int]
+    literals = []  # type: List[tuple]
+    literal_starts = []  # type: List[int]
+    code = js_code_only(text, slashes, literals, literal_starts) if js else ''
+    pattern_code = list(code)
+    for start in literal_starts:
+        pattern_code[start] = '@'  # Preserve a nonempty token for masked strings.
+    for start, end in literals:
+        raw = text[start + 1:end - 1]
+        # Decode escapes so an equivalent spelling such as "\\x2a" is judged
+        # by its value. An undecodable body keeps its raw text for the test.
+        decoded = js_string_value(raw) if '\\' in raw else raw
+        value = raw if decoded is None else decoded
+        # 'origin' keeps quoted cors option keys ({"origin": true}) visible.
+        if (value.lower() in ('host', 'listen') or value == 'origin' or re.fullmatch(LOCAL_HEADER_VALUE, value) or value in ('', 'localhost', '127.0.0.1', '::1',
+                                                  '0.0.0.0', '::', '*') or value.isascii() and value.isdigit()):
+            if text[start] == '`' or value != raw:
+                # Constant, no-substitution templates and escaped spellings
+                # have the same value as a plain quoted literal for these
+                # restricted values. Write the canonical literal, then pad
+                # with spaces (keeping line breaks) to preserve offsets.
+                canonical = '"' + value + '"'
+                breaks = ''.join(c for c in text[start:end] if c in '\r\n')
+                pattern_code[start:end] = canonical + breaks + ' ' * (end - start - len(canonical) - len(breaks))
+            else:
+                pattern_code[start:end] = text[start:end]
+    pattern_code = ''.join(pattern_code)
+    python_literals = []  # type: List[tuple]
+    python_code = python_code_only(text, python_literals) if lower.endswith('.py') else ''
+    python_pattern = list(python_code)
+    for start, end, value in python_literals:
+        if isinstance(value, str) and (value.lower() in ('host', '--host') or re.fullmatch(LOCAL_HEADER_VALUE, value) or value in ('localhost', '127.0.0.1', '::1', '0.0.0.0', '::', '*')):
+            raw = text[start:end]
+            if raw in ('"' + value + '"', "'" + value + "'"):
+                python_pattern[start:end] = raw
+            else:
+                # A prefixed (r"", u"", constant f""), triple-quoted or
+                # escaped spelling has the same value as the plain literal.
+                # Write the canonical literal, then pad with spaces (keeping
+                # line breaks) so later columns keep their offsets.
+                canonical = '"' + value + '"'
+                breaks = ''.join(c for c in raw if c in '\r\n')
+                python_pattern[start:end] = canonical + breaks + ' ' * (end - start - len(canonical) - len(breaks))
+        else:
+            # Preserve string concatenation and empty/nonempty semantics without
+            # exposing unrelated literal text to the pattern scanner.
+            if isinstance(value, bytes):
+                placeholder = "b'x'" if value else "b''"
+            else:
+                placeholder = "'x'" if value else "''"
+            python_pattern[start:start + len(placeholder)] = placeholder
+    python_pattern = ''.join(python_pattern)
+    # A quoted or computed key, such as {"enableDnsRebindingProtection": true},
+    # is the same property as the bare name. Write the bare name over the
+    # masked literal, padded with spaces, so offsets stay the same.
+    guard_code = list(code)
+    for start, end in literals:
+        raw = text[start + 1:end - 1]
+        if text[start] == '`' and '${' in raw:
+            continue
+        decoded = js_string_value(raw) if '\\' in raw else raw
+        if decoded == GUARD_KEY:
+            breaks = ''.join(c for c in text[start:end] if c in '\r\n')
+            guard_code[start:end] = GUARD_KEY + breaks + ' ' * (end - start - len(GUARD_KEY) - len(breaks))
+            if start and code[start - 1] == '[':
+                guard_code[start - 1] = ' '
+    # A bare key with identifier escapes, such as
+    # enableDnsRebindingProtect\u0069on, is the same property too.
+    for match in ESCAPED_IDENT_TOKEN.finditer(code):
+        if decoded_identifier(match.group()) == GUARD_KEY:
+            start, end = match.span()
+            guard_code[start:end] = GUARD_KEY + ' ' * (end - start - len(GUARD_KEY))
+    guard_code = ''.join(guard_code)
+    literal_ends = [end - 1 for _, end in literals]
+    guarded = bool(next(guard_matches(guard_code, literal_ends), None)) if js else False
+    confident_guard = (bool(next(guard_matches(guard_code[:slashes[0]], literal_ends), None))
+                       if slashes else guarded)
+    code_lines = []  # type: List[str]
+    pattern_lines = []  # type: List[str]
+    if js:
+        offset = 0
+        for raw_line in text.splitlines(keepends=True):
+            code_lines.append(code[offset:offset + len(raw_line)])
+            pattern_lines.append(pattern_code[offset:offset + len(raw_line)])
+            offset += len(raw_line)
+    offset = 0
+    raw_lines = text.splitlines(keepends=True)
+    for number, line in enumerate(text.splitlines(), 1):
+        # Once slash syntax appears, lexical interpretation can be ambiguous.
+        # Keep raw-line checks from that point so masking cannot hide a risk.
+        safe_mask = js and (not slashes or offset + len(raw_lines[number - 1]) <= slashes[0])
+        check_line = (pattern_lines[number - 1] if safe_mask else
+                      python_pattern[offset:offset + len(raw_lines[number - 1])] if lower.endswith('.py') else line)
+        if js and not safe_mask and offset < slashes[0]:
+            # On the line with the first slash, text before that slash is
+            # still lexically unambiguous: keep it masked, use raw text after.
+            split = slashes[0] - offset
+            check_line = pattern_lines[number - 1][:split] + line[split:]
+        if js and not safe_mask:
+            # The raw fallback can no longer trust lexical spans. Normalize
+            # only exact static risk values, retaining the conservative scan.
+            check_line = RAW_LITERAL.sub(normalize_raw_literal, check_line)
+        line_findings = classify_line(path, number, check_line)
+        findings.extend(line_findings)
+        if js:
+            wildcard, uncertain = js_listen_defaults(check_line, line)
+            if not safe_mask and (wildcard or uncertain):
+                wildcard, uncertain = False, True
+            if wildcard and not any(f.rule == 'bind-all-default' for f in line_findings):
+                findings.append(Finding(path, number, 'bind-all-default', BIND_DETAIL))
+            elif uncertain and not any(f.rule == 'bind-all-default' for f in line_findings):
+                findings.append(Finding(path, number, 'bind-host-uncertain', BIND_UNCERTAIN))
+        raw_matches = list(js_identifier_matches(CONSTRUCTOR, line)) if js else []
+        code_match = next(js_identifier_matches(CONSTRUCTOR, code_lines[number - 1]), None) if js else None
+        if (js and not guarded and code_match) or (lower.endswith('.py') and re.search(r'enable_dns_rebinding_protection[ \t]*=[ \t]*False', python_code[offset:offset + len(raw_lines[number - 1])])):
+            findings.append(Finding(path, number, 'transport-without-guard', TRANSPORT_DETAIL))
+        elif (js and slashes and raw_matches and not confident_guard
+              and (guarded or any(offset + match.start() >= slashes[0] for match in raw_matches))):
+            findings.append(Finding(path, number, 'transport-analysis-uncertain',
+                                    'slash syntax can hide a constructor or guard; manual review required'))
+        offset += len(raw_lines[number - 1])
+    if lower.endswith('.py'):
+        # Parse complete Python files to find origin values the line scanner
+        # missed: multiline values and annotated same-line assignments.
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = None
+        if tree is not None:
+            reported = {(finding.rule, finding.line) for finding in findings}
+            for node in ast.walk(tree):
+                annotated_hosts = []  # type: List[tuple]
+                if isinstance(node, ast.AnnAssign):
+                    target = node.target
+                    name = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else ''
+                    annotated_hosts.append((name, node.value, node.lineno))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    positional = node.args.posonlyargs + node.args.args
+                    pairs = list(zip(positional[len(positional) - len(node.args.defaults):], node.args.defaults))
+                    pairs += list(zip(node.args.kwonlyargs, node.args.kw_defaults))
+                    annotated_hosts.extend((arg.arg, default, arg.lineno)
+                                           for arg, default in pairs if arg.annotation is not None)
+                for name, default, host_line in annotated_hosts:
+                    if (name in ('host', 'HOST') and isinstance(default, ast.Constant)
+                            and isinstance(default.value, str) and default.value in ('0.0.0.0', '::')
+                            and ('bind-all-default', host_line) not in reported):
+                        findings.append(Finding(path, host_line, 'bind-all-default', BIND_DETAIL))
+                        reported.add(('bind-all-default', host_line))
+                value = None
+                if isinstance(node, ast.keyword) and node.arg == 'allow_origins':
+                    value = node.value
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if any((isinstance(target, ast.Name) and target.id == 'allow_origins') or
+                           (isinstance(target, ast.Attribute) and target.attr == 'allow_origins') for target in targets):
+                        value = node.value
+                # Same-line values the line scanner missed (for example an
+                # annotated `allow_origins: list[str] = ["*"]`) are checked too.
+                if value is not None and wildcard_origin_value(value):
+                    value_end = getattr(value, 'end_lineno', None) or value.lineno
+                    if not any(f.rule == 'wildcard-cors' and node.lineno <= f.line <= value_end for f in findings):
+                        findings.append(Finding(path, node.lineno, 'wildcard-cors', CORS_DETAIL))
+    if js:
+        # A newline may separate the method from its opening parenthesis.
+        # Search raw suffixes after slash ambiguity, and otherwise masked code.
+        scan_text = pattern_code if not slashes else pattern_code[:slashes[0]] + text[slashes[0]:]
+        newlines = []  # type: List[int]
+        line_end = 0
+        for raw_line in raw_lines[:-1]:
+            line_end += len(raw_line)
+            newlines.append(line_end)
+        multiline_ref = r"(?:\.[ \t\r\n\u2028\u2029]*listen|\[[ \t\r\n\u2028\u2029]*[\"'`]listen[\"'`][ \t\r\n\u2028\u2029]*\])(?:!|\?\.)?[ \t\r\n\u2028\u2029]*\("
+        for match in re.finditer(multiline_ref, scan_text):
+            if not any(char in match.group() for char in '\r\n\u2028\u2029'):
+                continue
+            line_no = bisect.bisect_right(newlines, match.start()) + 1
+            # Only analyze a complete same-line argument tail before slash
+            # ambiguity. Otherwise preserve the conservative uncertainty.
+            line_index = bisect.bisect_right(newlines, match.end())
+            end = newlines[line_index] if line_index < len(newlines) else len(text)
+            if end - match.end() > 4096:
+                findings.append(Finding(path, line_no, 'bind-host-uncertain', BIND_UNCERTAIN))
+                continue
+            if slashes and end > slashes[0]:
+                findings.append(Finding(path, line_no, 'bind-host-uncertain', BIND_UNCERTAIN))
+                continue
+            # Limit the candidate to this call. Masked strings/comments cannot
+            # change the parenthesis balance; preserved literals need quoting.
+            depth = 1
+            quote = ''
+            escaped = False
+            close = None
+            for offset in range(match.end(), end):
+                char = scan_text[offset]
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif char == '\\':
+                        escaped = True
+                    elif char == quote:
+                        quote = ''
+                elif char in "\"'`":
+                    quote = char
+                elif char == '(':
+                    depth += 1
+                elif char == ')':
+                    depth -= 1
+                    if depth == 0:
+                        close = offset + 1
+                        break
+            if close is None:
+                findings.append(Finding(path, line_no, 'bind-host-uncertain', BIND_UNCERTAIN))
+                continue
+            end = close
+            prefix = re.sub(r'[\r\n\u2028\u2029]', ' ', scan_text[match.start():match.end()])
+            candidate = prefix + scan_text[match.end():end]
+            raw = prefix + text[match.end():end]
+            wildcard, uncertain = js_listen_defaults(candidate, raw)
+            if wildcard:
+                findings.append(Finding(path, line_no, 'bind-all-default', BIND_DETAIL))
+            elif uncertain:
+                findings.append(Finding(path, line_no, 'bind-host-uncertain', BIND_UNCERTAIN))
+        # A cors call whose options object spans lines: cors({\n origin: "*"\n}).
+        cors_lines = {f.line for f in findings if f.rule == 'wildcard-cors'}
+        for start in multiline_cors_wildcard(scan_text, js):
+            line_no = bisect.bisect_right(newlines, start) + 1
+            if line_no not in cors_lines:
+                cors_lines.add(line_no)
+                findings.append(Finding(path, line_no, 'wildcard-cors', CORS_DETAIL))
+    return findings
