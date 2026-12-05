@@ -3964,8 +3964,12 @@ def classify_line(path: str, line_no: int, line: str) -> List[Finding]:
     # os.getenv and os.environ.get return the default when HOST is unset.
     # Only that call's default argument (second positional or default=)
     # counts; an all-interfaces literal elsewhere on the line does not.
-    getenv = re.search(r'''os[ \t]*\.[ \t]*(?:getenv|environ[ \t]*\.[ \t]*get)[ \t]*\([ \t]*(["'])HOST\1[ \t]*,[ \t]*'''
-                       r'''(?:default[ \t]*=[ \t]*)?''' + BIND + r'[ \t]*[,)]', line)
+    # os must be a whole identifier: myos.environ.get(...) is unrelated.
+    getenv = next(bounded_name_matches(
+        r'''(?P<name>os)[ \t]*\.[ \t]*(?:getenv|environ[ \t]*\.[ \t]*get)[ \t]*\([ \t]*(?P<quote>["'])HOST(?P=quote)[ \t]*,[ \t]*'''
+        r'''(?:default[ \t]*=[ \t]*)?''' + BIND + r'[ \t]*[,)]',
+        line, js,
+    ), None)
     # process.env.HOST || "0.0.0.0" (or ??) falls back to the wildcard when
     # HOST is unset. Only a wildcard in that fallback chain counts; another
     # all-interfaces literal elsewhere on the line does not.
@@ -3985,14 +3989,17 @@ def normalize_raw_literal(match: 're.Match[str]') -> str:
     """Rewrite one same-line literal for the raw slash fallback.
 
     A constant template or an escaped spelling (such as "\\x2a") whose value
-    is an exact static risk value becomes the plain double-quoted literal,
-    padded with spaces so later columns keep their offsets. Any other
+    is an exact static risk value (or the cors key "origin") becomes the
+    plain double-quoted literal, padded with spaces so later columns keep
+    their offsets. Any other
     literal, including one that cannot be decoded, is left unchanged."""
     quote, body = match.group(1), match.group(2)
     if quote == '`' and '${' in body:
         return match.group(0)
     value = js_string_value(body) if '\\' in body else body
-    if value is None or not RAW_RISK_VALUE.fullmatch(value):
+    # 'origin' keeps escaped cors option keys (["ori\\x67in"]) visible, as
+    # the masked scan does.
+    if value is None or not (value == 'origin' or RAW_RISK_VALUE.fullmatch(value)):
         return match.group(0)
     if quote != '`' and value == body:
         return match.group(0)

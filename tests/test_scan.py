@@ -221,6 +221,35 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertFalse(any(f.rule == 'bind-all-default' for f in classify_file('x.py', source)))
 
+    def test_codex_env_default_requires_whole_os_identifier(self) -> None:
+        # os must be a whole identifier, not the suffix of myos.
+        for source in ('host = os.environ.get("HOST", "0.0.0.0")',
+                       'host = os.getenv("HOST", "::")',
+                       'run(os.getenv("HOST", "0.0.0.0"))',
+                       'host = a\u0301os.getenv("HOST", "0.0.0.0") or os.getenv("HOST", "0.0.0.0")'):
+            with self.subTest(source=source):
+                self.assertTrue(any(f.rule == 'bind-all-default' for f in classify_file('x.py', source)))
+        for source in ('host = myos.environ.get("HOST", "0.0.0.0")',
+                       'host = myos.getenv("HOST", "0.0.0.0")',
+                       'host = _os.getenv("HOST", "::")',
+                       'host = cos.environ.get("HOST", "0.0.0.0")',
+                       'host = a\u0301os.getenv("HOST", "0.0.0.0")',
+                       'host = a\u0301os.environ.get("HOST", "::")'):
+            with self.subTest(source=source):
+                self.assertFalse(any(f.rule == 'bind-all-default' for f in classify_file('x.py', source)))
+
+    def test_codex_escaped_origin_key_after_slash_fallback(self) -> None:
+        # An escaped origin key stays visible in the raw
+        # fallback that starts after an earlier slash such as 6 / 2.
+        for key in ('["ori\\x67in"]', '["ori\\u0067in"]', "['\\x6frigin']",
+                    '[`ori\\x67in`]', '"ori\\x67in"'):
+            source = 'const x = 6 / 2;\napp.use(cors({' + key + ': "*"}));\n'
+            with self.subTest(key=key):
+                found = [f.line for f in classify_file('a.js', source) if f.rule == 'wildcard-cors']
+                self.assertEqual(found, [2])
+        source = 'const x = 6 / 2;\napp.use(cors({["ori\\x67in"]: allowList}));\n'
+        self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('a.js', source)))
+
     def test_codex_python_prefixed_bind_literals(self) -> None:
         # A prefixed, constant f-string or triple-quoted spelling has the
         # same value as the plain literal, so it binds all interfaces too.
