@@ -997,7 +997,7 @@ def cors_option(line: str, js: bool, key: ParenValueKey) -> bool:
             stripped = stripped[1:].lstrip()
         if not stripped.startswith('{'):
             continue
-        if wrappers and not _closed_by_wrappers(stripped, wrappers):
+        if wrappers and not _closed_by_wrappers(stripped, wrappers, js):
             continue
         depth = 0
         quote = ''
@@ -1147,13 +1147,20 @@ def _skip_ts_assertions(rest: str, end_brace: bool = False) -> Optional[str]:
 
 
 def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
-    """Return the text after the TypeScript type at the start of text. The type
-    ends at a top-level comma, closing parenthesis, semicolon or a logical
-    operator (&&, ||, ??, ?), and with end_brace also at a top-level }.
-    Returns None for an empty or unbalanced type."""
+    """Return the text after the TypeScript type at the start of text.
+
+    The type ends at a top-level comma, closing parenthesis, semicolon, or
+    a logical operator (&&, ||, ??). A conditional type
+    (`T extends U ? A : B`) stays inside the type, including a nested one
+    and `infer`. A `?` with no open `extends` is a value ternary and ends
+    the type. With end_brace, a top-level } also ends a type. Returns None
+    for an empty type, an unbalanced bracket, or a conditional that has not
+    closed."""
     closers = []  # type: List[str]
     quote = ''
     index = 0
+    extends_open = 0
+    conditionals = 0
     while index < len(text):
         char = text[index]
         if quote:
@@ -1176,10 +1183,27 @@ def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
                 break
             if closers.pop() != char:
                 return None  # A bracket closed by the wrong kind.
-        elif not closers and (char in ',;?' or text.startswith('&&', index) or text.startswith('||', index)):
+        elif not closers and _extends_opens_conditional(text, index):
+            extends_open += 1
+            index += len('extends')
+            continue
+        elif not closers and char == '?':
+            # `T extends U ? A : B` is erased. A bare `?` is a value ternary,
+            # and the first `?` of `??` ends the type the same way.
+            if extends_open:
+                extends_open -= 1
+                conditionals += 1
+                index += 1
+                continue
+            break
+        elif not closers and char == ':' and conditionals:
+            conditionals -= 1
+            index += 1
+            continue
+        elif not closers and (char in ',;' or text.startswith('&&', index) or text.startswith('||', index)):
             break
         index += 1
-    if quote or closers or not text[:index].strip():
+    if quote or closers or conditionals or extends_open or not text[:index].strip():
         return None
     return text[index:]
 
@@ -1225,12 +1249,21 @@ def _top_level_properties(stripped: str) -> Optional[List[Tuple[str, int]]]:
     return None
 
 
-def _closed_by_wrappers(stripped: str, wrappers: int) -> bool:
+def _closed_by_wrappers(stripped: str, wrappers: int, js: bool = False) -> bool:
     """True when the object literal at the start of stripped is followed only by
     the given number of closing parentheses (with optional spaces), so the
     parentheses are transparent and not a comma expression or member access.
+    In JavaScript and TypeScript, erased assertions (as T, satisfies T, a
+    non-null !) may follow the object or any wrapper, as in
+    cors(({ origin: "*" } as const)). A conditional type is part of that
+    assertion (`as T extends U ? A : B`). A `?` with no `extends` is a
+    value ternary and is not. The runtime value is still the object.
     An object that continues on a later line cannot be checked here, so it
     stays in scope like an unwrapped multi-line literal."""
+
+    def skip(text: str) -> Optional[str]:
+        return _skip_ts_assertions(text) if js else text
+
     depth = 0
     quote = ''
     index = 0
@@ -1252,12 +1285,16 @@ def _closed_by_wrappers(stripped: str, wrappers: int) -> bool:
         elif char in ')]}':
             depth -= 1
             if depth == 0:
-                rest = stripped[index + 1:]
+                rest = skip(stripped[index + 1:])
                 for _ in range(wrappers):
+                    if rest is None:
+                        return False
                     rest = rest.lstrip()
                     if not rest.startswith(')'):
                         return False
-                    rest = rest[1:]
+                    rest = skip(rest[1:])
+                if rest is None:
+                    return False
                 # Only the end of the cors argument or the next argument may follow.
                 rest = rest.lstrip()
                 return not rest or rest.startswith(',')
@@ -2225,6 +2262,53 @@ def _ts_keyword(text: str, index: int, word: str) -> bool:
     return end >= len(text) or not (text[end].isalnum() or text[end] in '_$\u200c\u200d')
 
 
+def _decimal_point(text: str, dot: int) -> bool:
+    """True when the dot is a trailing numeric decimal, not member access.
+
+    `1. extends` is a numeric literal. `ns.extends` and `1.0.extends` are
+    property names. The digit run before a member dot already contains a dot.
+    """
+    prev = dot - 1
+    while prev >= 0 and text[prev].isspace():
+        prev -= 1
+    if prev < 0 or not text[prev].isdigit():
+        return False
+    while prev >= 0 and text[prev].isdigit():
+        prev -= 1
+    return not (prev >= 0 and text[prev] == '.')
+
+
+def _extends_opens_conditional(text: str, index: int) -> bool:
+    """True when `extends` at index opens a conditional type.
+
+    `ns.extends` is a property name. `1. extends` is a numeric literal.
+    `infer U extends string` constrains the inferred type. Only
+    `T extends U ? A : B` opens a conditional.
+    A property name must not swallow the following value ternary, and a
+    constraint must not leave the conditional open.
+    """
+    if not _ts_keyword(text, index, 'extends'):
+        return False
+    cursor = index - 1
+    while cursor >= 0 and text[cursor].isspace():
+        cursor -= 1
+    if cursor >= 0 and text[cursor] == '.' and not _decimal_point(text, cursor):
+        return False
+    if cursor < 0 or not (text[cursor].isalnum() or text[cursor] in '_$\u200c\u200d'):
+        return True
+    name_end = cursor
+    while name_end >= 0 and (text[name_end].isalnum() or text[name_end] in '_$\u200c\u200d'):
+        name_end -= 1
+    name_start = name_end + 1
+    cursor = name_start - 1
+    while cursor >= 0 and text[cursor].isspace():
+        cursor -= 1
+    infer_at = cursor - len('infer') + 1
+    if infer_at >= 0 and _ts_keyword(text, infer_at, 'infer') and infer_at + len('infer') - 1 == cursor:
+        return False
+    return True
+
+
 def _bind_skip_type(text: str) -> Optional[str]:
     """Text after a TypeScript type that starts at text.
 
@@ -2270,7 +2354,7 @@ def _bind_skip_type(text: str) -> Optional[str]:
                 return None
             index += 1
             continue
-        if not closers and _ts_keyword(text, index, 'extends'):
+        if not closers and _extends_opens_conditional(text, index):
             extends_open += 1
             index += len('extends')
             continue
