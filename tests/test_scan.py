@@ -733,6 +733,88 @@ class ScannerTests(unittest.TestCase):
                 self.check_line(line, 'wildcard-cors', False)
                 self.assertNotIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
 
+    def test_cors_format_template_consumed_star_python(self) -> None:
+        # A "*" that a formatting template consumes (a %-width or precision,
+        # a %(key) name, a str.format() field name) is not in the output.
+        for line in ('allow_origins="%*s" % (5, "safe")', 'allow_origins="%.*s" % (3, "safe")',
+                     'allow_origins="%-*.*s" % (5, 3, "safe")', 'allow_origins="%(*)s" % {"*": "safe"}',
+                     'allow_origins="{0[*]}".format({"*": "safe"})', 'allow_origins="{x.*}".format(x=o)',
+                     'allow_origins="{*}".format(**{"*": "safe"})',
+                     'allow_origins="{0:{1[*]}}".format("safe", {"*": "s"})',
+                     'allow_origins="{0:{1[*]}>9}".format("x", {"*": "*"})',
+                     'allow_origins="{0:*9{1}}".format("x", ">")',
+                     'allow_origins="{0:{1}*9}".format("x", "")',
+                     'allow_origins="{0:{1}9*<2}".format("x", "")'):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', False)
+                self.assertNotIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
+        # A "*" that stays literal output, a "*" fill in a format spec, and a
+        # template that does not parse still count.
+        for line in ('allow_origins="%s*" % ("a",)', 'allow_origins="%%*" % ()', 'allow_origins="%*s*" % (5, "a")',
+                     'allow_origins="{}*".format(1)', 'allow_origins="{0:*>9}".format("x")',
+                     'allow_origins="{0:*{1}9}".format("x", ">")',
+                     'allow_origins="{0:*{1}9}".format("x", "^")',
+                     'allow_origins="{0:{1}*<2}".format("x", "")',
+                     'allow_origins="{0:{1}*>9}".format("x", "")',
+                     'allow_origins="{0:{1}{2}*<3}".format("x", "", "")',
+                     'allow_origins="{0:*^{1[*]}}".format("x", {"*": 5})',
+                     'allow_origins="{0:*>{1[*]}}".format("x", {"*": 3})',
+                     'allow_origins="{{*}}".format()', 'allow_origins="%q*" % d', 'allow_origins="{*".format(d)'):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', True)
+                self.assertIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
+
+    def test_printf_flags_stay_inside_the_conversion(self) -> None:
+        # Zero-pad and the alternate-form mark are flags, not output.
+        # The flag class lists zero-pad first so this source is not a
+        # private issue reference. A star width is still consumed.
+        alt = "#"
+        hidden = (
+            'allow_origins="https://safe/%%%s010x" %% 1' % alt,
+            'allow_origins="%%%s*s" %% (5, "safe")' % alt,
+            'allow_origins="%%0%s10x" %% 1' % alt,
+        )
+        for line in hidden:
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', False)
+        shown = 'allow_origins="https://*.example/%%%s010x" %% 1' % alt
+        self.check_line(shown, 'wildcard-cors', True)
+
+    def test_cors_deep_nested_format_spec_does_not_recurse(self) -> None:
+        # About 1,000 nested replacement fields. The spec walk is a loop,
+        # so one file does not abort the scan. A star in the innermost
+        # field name is not output. A star fill at that spec is output.
+        hidden = '{0:' * 1000 + '{1[*]}' + '}' * 1000
+        source = 'allow_origins = "' + hidden + '".format(x)\n'
+        self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', source)))
+        shown = '{0:' * 1000 + '*>9' + '}' * 1000
+        source = 'allow_origins = "' + shown + '".format(x)\n'
+        self.assertTrue(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', source)))
+
+    def test_cors_nested_align_fill_and_linear_brace_match(self) -> None:
+        # Codex r4808652282: a nested field can be the align sign, so the
+        # character before it is still a fill (`*{1}9` becomes `*>9`).
+        # Codex r4808652288: matching every suffix again is quadratic.
+        # 8,000 nested fields are about 32 KiB and must stay under a second.
+        import time
+        line = 'allow_origins="{0:*{1}9}".format("x", ">")'
+        self.check_line(line, 'wildcard-cors', True)
+        # Codex r4808728417: an empty nested field leaves the later fill.
+        line = 'allow_origins="{0:{1}*<2}".format("x", "")'
+        self.check_line(line, 'wildcard-cors', True)
+        hidden = '{0:' * 8000 + '{1[*]}' + '}' * 8000
+        source = 'allow_origins = "' + hidden + '".format(x)\n'
+        started = time.perf_counter()
+        findings = classify_file('x.py', source)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertFalse(any(item.rule == 'wildcard-cors' for item in findings))
+        shown = '{0:' * 8000 + '*{1}9' + '}' * 8000
+        source = 'allow_origins = "' + shown + '".format("x", ">")\n'
+        started = time.perf_counter()
+        findings = classify_file('x.py', source)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertTrue(any(item.rule == 'wildcard-cors' for item in findings))
+
     def test_js_escaped_star_origin(self) -> None:
         for literal in (r'"\x2a"', r"'\u002a'", r'"\u{2a}"', r'"\*"', r'"\52"', '`\\x2a`', '"\\\n*"'):
             with self.subTest(literal=literal):
