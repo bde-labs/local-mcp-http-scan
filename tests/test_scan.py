@@ -1885,6 +1885,69 @@ class ScannerTests(unittest.TestCase):
                 self.assertEqual(found, lines)
         self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', 'cors({"credentials": True})\n')))
 
+    def test_codex_wrapped_cors_origin_through_ts_assertions(self) -> None:
+        # Codex r4793254608: TypeScript assertions inside or after the
+        # transparent parentheses are erased at runtime, so the wildcard
+        # origin still reaches cors(). Codex r4807037260: a conditional
+        # type in that assertion is erased too.
+        for line in ('app.use(cors(({ origin: "*" } as const)))',
+                     'app.use(cors(({ origin: "*" } satisfies CorsOptions)))',
+                     'app.use(cors(({ origin: "*" }!)))',
+                     'app.use(cors(({ origin: "*" }) as CorsOptions))',
+                     'app.use(cors((({ origin: "*" } as const)) as CorsOptions))',
+                     'app.use(cors(({ origin: true } as const)))',
+                     'app.use(cors(({ origin: "*" } as unknown as CorsOptions), extra))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A : B)))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A extends B ? C : D : E)))',
+                     'app.use(cors(({ origin: "*" } as T extends infer U ? U : never)))',
+                     'app.use(cors(({ origin: "*" } as Foo<T extends U ? A : B>)))',
+                     'app.use(cors(({ origin: true } as string extends string ? CorsOptions : never)))'):
+            with self.subTest(line=line):
+                self.check_js_line(line, 'wildcard-cors', True)
+        for line in ('app.use(cors(({ origin: "*" } as X).y))',
+                     'app.use(cors(({ origin: "*" } as X && o)))',
+                     'app.use(cors(({ origin: "*" } as)))',
+                     'app.use(cors(({ origin: "*" } != o)))',
+                     'app.use(cors(({ origin: "*" }) as X || o))',
+                     'app.use(cors(({ origin: "*" } as X ? a : b)))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A : B).y))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A : B && o)))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A : B || o)))',
+                     'app.use(cors(({ origin: "*" } as T extends U ? A)))',
+                     'app.use(cors(({ origin: "*" } as Foo<T extends U ? A : B>).y))'):
+            with self.subTest(line=line):
+                self.check_js_line(line, 'wildcard-cors', False)
+
+    def test_codex_extends_property_and_constrained_infer(self) -> None:
+        # Codex r4807240316: `ns.extends` is a property, not a conditional.
+        # `infer U extends string` is a constraint, not a second conditional.
+        for line in ('app.use(cors(({ origin: "*" } as typeof ns.extends)))',
+                     'app.use(cors(({ origin: "*" } as T extends infer U extends string ? A : B)))',
+                     'app.use(cors(({ origin: true } as T extends infer U extends string ? A : B)))'):
+            with self.subTest(line=line):
+                self.check_js_line(line, 'wildcard-cors', True)
+        for line in ('app.use(cors(({ origin: "*" } as typeof ns.extends ? safe : safe)))',
+                     'app.use(cors((safe as typeof ns.extends ? safe : safe)))'):
+            with self.subTest(line=line):
+                self.check_js_line(line, 'wildcard-cors', False)
+        self.check_js_line('const host = "0.0.0.0" as typeof ns.extends;', 'bind-all-default', True)
+        self.check_js_line(
+            'const host = "0.0.0.0" as T extends infer U extends string ? string : never;',
+            'bind-all-default', True)
+        self.check_js_line(
+            'const host = "0.0.0.0" as typeof ns.extends ? "127.0.0.1" : "127.0.0.1";',
+            'bind-all-default', False)
+        # Codex r4807496584: `1.` is a numeric literal, not `ns.extends`.
+        self.check_js_line(
+            'app.use(cors(({ origin: "*" } as 1. extends number ? object : never)))',
+            'wildcard-cors', True)
+        self.check_js_line(
+            'const host = "0.0.0.0" as 1. extends number ? string : never;',
+            'bind-all-default', True)
+        self.check_js_line(
+            'app.use(cors(({ origin: "*" } as 1.0.extends ? safe : safe)))',
+            'wildcard-cors', False)
+
     def test_codex_cors_options_without_origin_through_ts_assertions(self) -> None:
         # Codex r4796621147: TypeScript assertions are erased at runtime, so an
         # origin-less options object still keeps the default origin "*".
@@ -1897,7 +1960,8 @@ class ScannerTests(unittest.TestCase):
                      'app.use(cors(({ credentials: true }) as CorsOptions))',
                      'app.use(cors(({ credentials: true } as CorsOptions)))',
                      'app.use(cors({ credentials: true } as { credentials: boolean }))',
-                     'app.use(cors({ credentials: true } as (o: string) => void))'):
+                     'app.use(cors({ credentials: true } as (o: string) => void))',
+                     'app.use(cors({ credentials: true } as T extends U ? A : B))'):
             with self.subTest(line=line):
                 self.check_js_line(line, 'wildcard-cors', True)
         for line in ('app.use(cors({ origin: allow } as CorsOptions))',
@@ -1907,7 +1971,8 @@ class ScannerTests(unittest.TestCase):
                      'app.use(cors({ credentials: true } != o))',
                      'app.use(cors(({ credentials: true } as X).y))',
                      'app.use(cors({ credentials: true } as))',
-                     'app.use(cors({ credentials: true } as X > y))'):
+                     'app.use(cors({ credentials: true } as X > y))',
+                     'app.use(cors({ credentials: true } as X ? a : b))'):
             with self.subTest(line=line):
                 self.check_js_line(line, 'wildcard-cors', False)
         found = [f.line for f in classify_file('x.ts', 'app.use(cors({\n  credentials: true,\n} as CorsOptions));\n')
