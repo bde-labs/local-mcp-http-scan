@@ -3,6 +3,7 @@ import ast
 import bisect
 import io
 import re
+import string
 import tokenize
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
@@ -1704,11 +1705,202 @@ def wildcard_origin_value(value: ast.AST) -> bool:
             # list(["*"]) holds the same elements. Other calls are not followed.
             pending.append((node.args[0], element))
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and not element:
-            pending.append((node.left, False))
+            pending.append((_template_output(node.left, _percent_literal_text), False))
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
               and node.func.attr == 'format' and not element):
-            pending.append((node.func.value, False))
+            pending.append((_template_output(node.func.value, _format_literal_text), False))
     return False
+
+
+# One printf-style conversion: an optional (key), flags, width, precision,
+# length modifier and the conversion type. "*" as width or precision takes
+# its value from the arguments; it is not written to the output.
+# The flag set lists zero-pad before the alternate-form mark. The set is
+# the same. A hash glued to a digit reads as a private issue number.
+_PERCENT_SPEC = re.compile(r'%(?:\([^()]*\))?[0# +\-]*(?:\*|\d+)?(?:\.(?:\*|\d+)?)?[hlL]?([diouxXeEfFgGcrsa%])')
+
+
+def _percent_literal_text(template: str) -> Optional[str]:
+    """The text a %-template writes itself: its pieces outside conversions,
+    with %% as "%". None when a "%" does not start a valid conversion."""
+    parts = []  # type: List[str]
+    position = 0
+    while True:
+        index = template.find('%', position)
+        if index < 0:
+            parts.append(template[position:])
+            return ''.join(parts)
+        parts.append(template[position:index])
+        match = _PERCENT_SPEC.match(template, index)
+        if match is None:
+            return None
+        if match.group(0) == '%%':
+            parts.append('%')
+        position = match.end()
+
+
+_FORMAT_ALIGN = set('<>^=')
+
+
+def _brace_matches(text: str) -> Optional[dict]:
+    """Map each '{' to the index of its closing '}'.
+
+    One left-to-right pass. None when a brace is unmatched. Later lookups
+    do not scan the suffix again.
+    """
+    stack = []  # type: List[int]
+    matches = {}  # type: dict
+    for index, char in enumerate(text):
+        if char == '{':
+            stack.append(index)
+        elif char == '}':
+            if not stack:
+                return None
+            matches[stack.pop()] = index
+    if stack:
+        return None
+    return matches
+
+
+def _nested_spec_span(text: str, body_start: int, body_end: int) -> Optional[Tuple[int, int]]:
+    """Format-spec span inside one replacement field, exclusive of its braces.
+
+    body_start is the first character after '{'. body_end is the index of
+    the closing '}'. The span is empty when the field has no spec. None when
+    the field does not parse. A colon inside brackets belongs to the field
+    name (`{1[*]}`).
+    """
+    depth = 0
+    index = body_start
+    while index < body_end:
+        char = text[index]
+        if char == '[':
+            depth += 1
+        elif char == ']':
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0 and char == ':':
+            return (index + 1, body_end)
+        elif depth == 0 and char == '!':
+            rest = index + 2
+            if rest >= body_end:
+                return (body_end, body_end)
+            if text[rest] == ':':
+                return (rest + 1, body_end)
+            return None
+        index += 1
+    return (body_end, body_end)
+
+
+def _spec_written(tokens: list) -> str:
+    """Characters this format spec writes.
+
+    The fill before an align sign is written (`*>9` pads with `*`). A nested
+    field can expand to nothing, so `{1}*<2` becomes `*<2` and that star is
+    still the fill. A nested field can also supply the align sign
+    (`*{1}9` becomes `*>9`), so the character before it is kept. Other
+    literal spec text is not written. Nested specs contribute their own fills.
+    """
+    index = 0
+    # Nested fields can be empty. Skip them before the fill and align pair.
+    while index < len(tokens) and tokens[index][0] == 'N':
+        index += 1
+    leading = []  # type: List[str]
+    while index < len(tokens) and tokens[index][0] == 'L' and len(leading) < 2:
+        leading.append(tokens[index][1])
+        index += 1
+    fill = ''
+    if len(leading) >= 2 and leading[1] in _FORMAT_ALIGN:
+        fill = leading[0]
+    elif len(leading) == 1 and index < len(tokens) and tokens[index][0] == 'N':
+        fill = leading[0]
+    nested = []  # type: List[str]
+    for kind, value in tokens:
+        if kind == 'N':
+            nested.append(value)
+    return fill + ''.join(nested)
+
+
+def _format_spec_output(spec: str) -> Optional[str]:
+    """Text a format spec writes itself.
+
+    The fill before an align sign is written (`*>9` pads with `*`). A nested
+    replacement field is consumed: `{1[*]}` selects an argument and does not
+    write the star in that name. A star immediately before that field
+    (`*{1}9`) can still be the fill, because the field can be the align
+    sign. A star after a field that can be empty (`{1}*<2`) is kept too.
+    None when the spec does not parse. Braces are matched once and the
+    walk uses an explicit stack, so a deep nest does not rescan each suffix
+    or hit the recursion limit.
+    """
+    matches = _brace_matches(spec)
+    if matches is None:
+        return None
+    # Each frame is [end, index, tokens]. end is exclusive. A token is
+    # ('L', char) or ('N', nested output).
+    frames = [[len(spec), 0, []]]  # type: List[list]
+    while frames:
+        end, index, tokens = frames[-1]
+        if index >= end:
+            result = _spec_written(tokens)
+            frames.pop()
+            if not frames:
+                return result
+            frames[-1][2].append(('N', result))
+            continue
+        char = spec[index]
+        if char == '{':
+            close = matches.get(index)
+            if close is None or close >= end:
+                return None
+            span = _nested_spec_span(spec, index + 1, close)
+            if span is None:
+                return None
+            frames[-1][1] = close + 1
+            spec_start, spec_end = span
+            if spec_start == spec_end:
+                tokens.append(('N', ''))
+            else:
+                frames.append([spec_end, spec_start, []])
+        elif char == '}':
+            return None
+        else:
+            tokens.append(('L', char))
+            frames[-1][1] = index + 1
+    return None
+
+
+def _format_literal_text(template: str) -> Optional[str]:
+    """The text a str.format() template writes itself: the literal pieces
+    and each format spec's fill (a "*" fill such as {0:*>9} pads with stars).
+    A field name such as {0[*]}, including one nested in a spec
+    ({0:{1[*]}}), only selects an argument. None when the template does
+    not parse."""
+    parts = []  # type: List[str]
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError:
+        return None
+    for literal, _field, spec, _conversion in parsed:
+        parts.append(literal)
+        if spec:
+            got = _format_spec_output(spec)
+            if got is None:
+                return None
+            parts.append(got)
+    return ''.join(parts)
+
+
+def _template_output(template: ast.AST, literal_text) -> ast.AST:
+    """Replace a constant formatting template with the text it emits, so a
+    "*" that the formatting consumes (%*s, {0[*]}) is not followed. Keep the
+    raw template when it is not a constant string or does not parse."""
+    if isinstance(template, ast.Constant) and isinstance(template.value, str):
+        text = literal_text(template.value)
+        if text is not None:
+            return ast.Constant(value=text)
+    return template
 
 
 def wildcard_origin_line(line: str, js: bool = False) -> bool:
