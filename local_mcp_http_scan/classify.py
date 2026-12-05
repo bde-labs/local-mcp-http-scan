@@ -3,6 +3,7 @@ import ast
 import bisect
 import io
 import re
+import string
 import tokenize
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
@@ -1703,12 +1704,1458 @@ def wildcard_origin_value(value: ast.AST) -> bool:
               and node.func.id in VALUE_CONVERSIONS and node.args):
             # list(["*"]) holds the same elements. Other calls are not followed.
             pending.append((node.args[0], element))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and not element:
-            pending.append((node.left, False))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            # The formatted text, including when this expression is one
+            # element of a list, tuple, or set. ["%s" % "*"] is ["*"].
+            rendered = _percent_rendered(node)
+            if rendered is not None:
+                if rendered == '*' if element else '*' in rendered:
+                    return True
+            elif not element:
+                # The template's own text, plus a value a conversion selects.
+                # "%(*)s" % {"*": "*"} writes the mapped value, not the key.
+                pending.append((_template_output(node.left, _percent_literal_text), False))
+                pending.extend((value, False) for value in _percent_selected_values(node))
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-              and node.func.attr == 'format' and not element):
-            pending.append((node.func.value, False))
+              and node.func.attr == 'format'):
+            # "{0[*]}".format({"*": "*"}) writes the selected value.
+            # A star in the field name is not that value. A fully static call
+            # uses the whole formatted string, so a spec that pads with "*"
+            # counts, and "{:.0s}".format("*") is empty. An element must be
+            # exactly "*".
+            rendered = _format_rendered(node)
+            if rendered is not None:
+                if rendered == '*' if element else '*' in rendered:
+                    return True
+            elif not element:
+                pending.append((_template_output(node.func.value, _format_literal_text), False))
+                pending.extend((value, False) for value in _format_selected_values(node))
     return False
+
+
+# One printf-style conversion: an optional (key), flags, width, precision,
+# length modifier and the conversion type. "*" as width or precision takes
+# its value from the arguments; it is not written to the output.
+# The flag set lists zero-pad before the alternate-form mark. The set is
+# the same. A hash glued to a digit reads as a private issue number.
+_PERCENT_SPEC = re.compile(r'%(?:\([^()]*\))?[0# +\-]*(?:\*|\d+)?(?:\.(?:\*|\d+)?)?[hlL]?([diouxXeEfFgGcrsa%])')
+
+
+def _percent_literal_text(template: str) -> Optional[str]:
+    """The text a %-template writes itself: its pieces outside conversions,
+    with %% as "%". None when a "%" does not start a valid conversion."""
+    parts = []  # type: List[str]
+    position = 0
+    while True:
+        index = template.find('%', position)
+        if index < 0:
+            parts.append(template[position:])
+            return ''.join(parts)
+        parts.append(template[position:index])
+        match = _PERCENT_SPEC.match(template, index)
+        if match is None:
+            return None
+        if match.group(0) == '%%':
+            parts.append('%')
+        position = match.end()
+
+
+_FORMAT_ALIGN = set('<>^=')
+
+
+def _brace_matches(text: str) -> Optional[dict]:
+    """Map each '{' to the index of its closing '}'.
+
+    One left-to-right pass. None when a brace is unmatched. Later lookups
+    do not scan the suffix again.
+    """
+    stack = []  # type: List[int]
+    matches = {}  # type: dict
+    for index, char in enumerate(text):
+        if char == '{':
+            stack.append(index)
+        elif char == '}':
+            if not stack:
+                return None
+            matches[stack.pop()] = index
+    if stack:
+        return None
+    return matches
+
+
+def _nested_spec_span(text: str, body_start: int, body_end: int) -> Optional[Tuple[int, int]]:
+    """Format-spec span inside one replacement field, exclusive of its braces.
+
+    body_start is the first character after '{'. body_end is the index of
+    the closing '}'. The span is empty when the field has no spec. None when
+    the field does not parse. A colon inside brackets belongs to the field
+    name (`{1[*]}`).
+    """
+    depth = 0
+    index = body_start
+    while index < body_end:
+        char = text[index]
+        if char == '[':
+            depth += 1
+        elif char == ']':
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0 and char == ':':
+            return (index + 1, body_end)
+        elif depth == 0 and char == '!':
+            rest = index + 2
+            if rest >= body_end:
+                return (body_end, body_end)
+            if text[rest] == ':':
+                return (rest + 1, body_end)
+            return None
+        index += 1
+    return (body_end, body_end)
+
+
+def _spec_written(tokens: list) -> str:
+    """Characters this format spec writes.
+
+    The fill before an align sign is written (`*>9` pads with `*`). A nested
+    field can expand to nothing, so `{1}*<2` becomes `*<2` and that star is
+    still the fill. A nested field can also supply the align sign
+    (`*{1}9` becomes `*>9`), so the character before it is kept. Other
+    literal spec text is not written. Nested specs contribute their own fills.
+    """
+    index = 0
+    # Nested fields can be empty. Skip them before the fill and align pair.
+    while index < len(tokens) and tokens[index][0] == 'N':
+        index += 1
+    leading = []  # type: List[str]
+    while index < len(tokens) and tokens[index][0] == 'L' and len(leading) < 2:
+        leading.append(tokens[index][1])
+        index += 1
+    fill = ''
+    if len(leading) >= 2 and leading[1] in _FORMAT_ALIGN:
+        fill = leading[0]
+    elif len(leading) == 1 and index < len(tokens) and tokens[index][0] == 'N':
+        fill = leading[0]
+    nested = []  # type: List[str]
+    for kind, value in tokens:
+        if kind == 'N':
+            nested.append(value)
+    return fill + ''.join(nested)
+
+
+def _format_spec_output(spec: str) -> Optional[str]:
+    """Text a format spec writes itself.
+
+    The fill before an align sign is written (`*>9` pads with `*`). A nested
+    replacement field is consumed: `{1[*]}` selects an argument and does not
+    write the star in that name. A star immediately before that field
+    (`*{1}9`) can still be the fill, because the field can be the align
+    sign. A star after a field that can be empty (`{1}*<2`) is kept too.
+    None when the spec does not parse. Braces are matched once and the
+    walk uses an explicit stack, so a deep nest does not rescan each suffix
+    or hit the recursion limit.
+    """
+    matches = _brace_matches(spec)
+    if matches is None:
+        return None
+    # Each frame is [end, index, tokens]. end is exclusive. A token is
+    # ('L', char) or ('N', nested output).
+    frames = [[len(spec), 0, []]]  # type: List[list]
+    while frames:
+        end, index, tokens = frames[-1]
+        if index >= end:
+            result = _spec_written(tokens)
+            frames.pop()
+            if not frames:
+                return result
+            frames[-1][2].append(('N', result))
+            continue
+        char = spec[index]
+        if char == '{':
+            close = matches.get(index)
+            if close is None or close >= end:
+                return None
+            span = _nested_spec_span(spec, index + 1, close)
+            if span is None:
+                return None
+            frames[-1][1] = close + 1
+            spec_start, spec_end = span
+            if spec_start == spec_end:
+                tokens.append(('N', ''))
+            else:
+                frames.append([spec_end, spec_start, []])
+        elif char == '}':
+            return None
+        else:
+            tokens.append(('L', char))
+            frames[-1][1] = index + 1
+    return None
+
+
+def _format_literal_text(template: str) -> Optional[str]:
+    """The text a str.format() template writes itself: the literal pieces
+    and each format spec's fill (a "*" fill such as {0:*>9} pads with stars).
+    A field name such as {0[*]}, including one nested in a spec
+    ({0:{1[*]}}), only selects an argument. None when the template does
+    not parse."""
+    parts = []  # type: List[str]
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError:
+        return None
+    for literal, _field, spec, _conversion in parsed:
+        parts.append(literal)
+        if spec:
+            got = _format_spec_output(spec)
+            if got is None:
+                return None
+            parts.append(got)
+    return ''.join(parts)
+
+
+def _mapping_key(node: ast.AST):
+    """A static dict key: a string, or an integer constant.
+
+    bool is stored as 0 or 1, matching a format lookup of [0] or [1].
+    A unary minus is that negative integer. None when the key is not static.
+    """
+    if isinstance(node, ast.Constant):
+        if type(node.value) is str:
+            return node.value
+        if type(node.value) is int:
+            return node.value
+        if type(node.value) is bool:
+            return int(node.value)
+    return _static_int(node)
+
+
+def _collect_mapping(node: ast.Dict, found: dict, depth: int = 0) -> bool:
+    """Collect deterministic static entries of a dict literal into `found`.
+
+    Returns True when every key (including unpacked dict literals) is static,
+    so `found` is the exact mapping. When an unknown key or non-static unpack
+    appears, earlier entries are cleared because it may overwrite them, and
+    later static keys still deterministically win.
+    """
+    if depth > 8:
+        found.clear()
+        return False
+    exact = True
+    for key, value in zip(node.keys, node.values):
+        if key is None:
+            if isinstance(value, ast.Dict):
+                if not _collect_mapping(value, found, depth + 1):
+                    exact = False
+            else:
+                found.clear()
+                exact = False
+            continue
+        got = _mapping_key(key)
+        if got is None:
+            found.clear()
+            exact = False
+            continue
+        found[got] = value
+    return exact
+
+
+def _mapping_literal(node: ast.AST) -> Optional[dict]:
+    """Static keys of a dict literal, or None when any key is not static."""
+    if not isinstance(node, ast.Dict):
+        return None
+    found = {}  # type: dict
+    if not _collect_mapping(node, found):
+        return None
+    return found
+
+
+def _deterministic_mapping(node: ast.AST) -> Optional[dict]:
+    """Deterministic static entries of a dict literal, or None for non-dicts.
+
+    Constant entries that follow any dynamic key or unpack stay because they
+    overwrite earlier keys with the same value.
+    """
+    if not isinstance(node, ast.Dict):
+        return None
+    found = {}  # type: dict
+    _collect_mapping(node, found)
+    return found
+
+
+def _sequence_literal(node: ast.AST) -> Optional[List[ast.AST]]:
+    """Elements of a list or tuple literal, or None when one is starred."""
+    if isinstance(node, (ast.List, ast.Tuple)) and not any(
+            isinstance(item, ast.Starred) for item in node.elts):
+        return list(node.elts)
+    return None
+
+
+def _string_precision(spec: str) -> Optional[int]:
+    """How many characters a static %s, %r, or %a precision keeps.
+
+    None when that conversion has no precision, or the precision is a star.
+    `%.s` and `%.0s` keep nothing. Width does not remove characters.
+    """
+    if not spec or spec[-1] not in 'sra':
+        return None
+    body = spec[1:]
+    if body.startswith('('):
+        end = body.find(')')
+        if end < 0:
+            return None
+        body = body[end + 1:]
+    while body and body[0] in '0# +-':
+        body = body[1:]
+    if body.startswith('*'):
+        body = body[1:]
+    else:
+        while body and body[0].isascii() and body[0].isdigit():
+            body = body[1:]
+    if not body.startswith('.'):
+        return None
+    body = body[1:]
+    if body.startswith('*'):
+        return None
+    digits = []  # type: List[str]
+    while body and body[0].isascii() and body[0].isdigit():
+        digits.append(body[0])
+        body = body[1:]
+    if not digits:
+        return 0
+    trimmed = ''.join(digits).lstrip('0')
+    if not trimmed:
+        return 0
+    if len(trimmed) > 9:
+        return None
+    return int(trimmed)
+
+
+def _decimal_exceeds(digits: str, limit: int) -> bool:
+    """True when ASCII decimal `digits` denotes an integer strictly above `limit`.
+
+    Compares decimal text directly so inputs past Python's integer-string
+    digit limit never raise ValueError.
+    """
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    trimmed = digits.lstrip('0')
+    if not trimmed:
+        return False
+    cap_text = str(limit)
+    if len(trimmed) != len(cap_text):
+        return len(trimmed) > len(cap_text)
+    return trimmed > cap_text
+
+
+def _bounded_index(digits: str, length: int) -> Optional[int]:
+    """Parse non-negative ASCII decimal `digits` if it is strictly below `length`."""
+    if length <= 0 or not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    if _decimal_exceeds(digits, length - 1):
+        return None
+    trimmed = digits.lstrip('0') or '0'
+    return int(trimmed)
+
+
+def _static_int(node: ast.AST) -> Optional[int]:
+    """A static integer, including a unary plus or minus.
+
+    bool is not an integer here. A long chain of signs is not static.
+    """
+    sign = 1
+    seen = 0
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        seen += 1
+        if seen > 8:
+            return None
+        if isinstance(node.op, ast.USub):
+            sign = -sign
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
+def _static_float(node: ast.AST) -> Optional[float]:
+    """A static float, including a unary plus or minus.
+
+    Preserves negative zero (`-0.0`). A long chain of signs is not static.
+    """
+    negate = False
+    seen = 0
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        seen += 1
+        if seen > 8:
+            return None
+        if isinstance(node.op, ast.USub):
+            negate = not negate
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is float:
+        return -node.value if negate else node.value
+    return None
+
+
+def _limit_percent_value(node: ast.AST, spec: str, precision=None) -> ast.AST:
+    """The text a static conversion writes, when that text is static.
+
+    `precision` overrides the spec. A negative precision writes nothing.
+    A static %c code point becomes the one character it writes. Static
+    non-string operands for %s, %r, and %a become their emitted text.
+    """
+    if not spec:
+        return node
+    if spec[-1] == 'c':
+        code = _static_int(node)
+        if code is not None and 0 <= code <= 0x10FFFF:
+            return ast.Constant(value=chr(code))
+        if isinstance(node, ast.Constant) and type(node.value) is str and len(node.value) == 1:
+            return ast.Constant(value=node.value)
+        return node
+    if spec[-1] not in 'sra':
+        return node
+    value = _format_argument(node)
+    if value is _MISSING:
+        return node
+    if precision is None:
+        precision = _string_precision(spec)
+    if type(value) is str and precision is None:
+        return node
+    if spec[-1] == 'r':
+        text = repr(value)
+    elif spec[-1] == 'a':
+        text = ascii(value)
+    else:
+        text = str(value)
+    if precision is not None:
+        if precision < 0:
+            return ast.Constant(value='')
+        text = text[:precision]
+    return ast.Constant(value=text)
+
+
+def _percent_selected_values(node: ast.BinOp) -> List[ast.AST]:
+    """Values a %-operation writes when the template and arguments are static.
+
+    A star width, a star precision, and a mapping key are not written.
+    The value that position or key selects is written. A static %s, %r, or
+    %a precision keeps only that many characters of a static string, so
+    `"%.0s" % "*"` does not write the star. A `*` precision that is a static
+    integer, including a unary minus, is the same limit. A negative precision
+    writes nothing. A static %c code point becomes the one character it
+    writes, so `"%c" % 42` writes "*". None of those values is returned when
+    the template is not a constant string or does not parse.
+    """
+    template = node.left
+    if not isinstance(template, ast.Constant) or type(template.value) is not str:
+        return []
+    text = template.value
+    slots = []  # type: List[tuple]
+    mapping = False
+    positional = False
+    position = 0
+    while True:
+        index = text.find('%', position)
+        if index < 0:
+            break
+        match = _PERCENT_SPEC.match(text, index)
+        if match is None:
+            return []
+        spec = match.group(0)
+        position = match.end()
+        if spec == '%%':
+            continue
+        body = spec[1:]
+        key = None
+        if body.startswith('('):
+            end = body.find(')')
+            if end < 0:
+                return []
+            key = body[1:end]
+            body = body[end + 1:]
+            mapping = True
+        else:
+            positional = True
+        if mapping and positional:
+            return []
+        while body and body[0] in '0# +-':
+            body = body[1:]
+        if body.startswith('*'):
+            if mapping:
+                return []
+            slots.append(('width', None, ''))
+            body = body[1:]
+        else:
+            while body and body[0].isdigit():
+                body = body[1:]
+        if body.startswith('.'):
+            body = body[1:]
+            if body.startswith('*'):
+                if mapping:
+                    return []
+                slots.append(('prec', None, ''))
+                body = body[1:]
+            else:
+                while body and body[0].isdigit():
+                    body = body[1:]
+        if key is not None:
+            slots.append(('map', key, spec))
+        else:
+            slots.append(('value', None, spec))
+    if mapping:
+        table = _deterministic_mapping(node.right)
+        if table is None:
+            return []
+        chosen = []  # type: List[ast.AST]
+        for kind, key, spec in slots:
+            if kind == 'map' and key in table:
+                chosen.append(_limit_percent_value(table[key], spec))
+        return chosen
+    args = _sequence_literal(node.right)
+    if args is None:
+        args = [node.right]
+    cursor = 0
+    values = []  # type: List[ast.AST]
+    held = None  # type: Optional[int]
+    dynamic_prec = False
+    for kind, _key, spec in slots:
+        if cursor >= len(args):
+            break
+        if kind == 'width':
+            cursor += 1
+            continue
+        if kind == 'prec':
+            arg = args[cursor]
+            cursor += 1
+            number = _static_int(arg)
+            if number is None:
+                held = None
+                dynamic_prec = True
+            else:
+                held = number
+                dynamic_prec = False
+            continue
+        if dynamic_prec:
+            values.append(args[cursor])
+        else:
+            values.append(_limit_percent_value(args[cursor], spec, held))
+        held = None
+        dynamic_prec = False
+        cursor += 1
+    return values
+
+
+def _format_field_steps(field: str) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
+    """The argument name and each `.attr` or `[index]` step, or None.
+
+    An empty argument name is automatic numbering (`{}`).
+    """
+    if field is None:
+        return None
+    match = re.match(r'\A([^.\[]*)(.*)\Z', field)
+    if match is None:
+        return None
+    arg = match.group(1)
+    rest = match.group(2)
+    steps = []  # type: List[Tuple[str, str]]
+    position = 0
+    for step in re.finditer(r'\.([A-Za-z_][A-Za-z0-9_]*)|\[([^\[\]]*)\]', rest):
+        if step.start() != position:
+            return None
+        if step.group(1) is not None:
+            steps.append(('attr', step.group(1)))
+        else:
+            steps.append(('item', step.group(2)))
+        position = step.end()
+    if position != len(rest):
+        return None
+    return arg, steps
+
+
+def _static_item(node: ast.AST, key: str, tables=None) -> Optional[ast.AST]:
+    """One static subscript, or None when the container or key is not static.
+
+    `tables` stores each dict literal for this format call. Repeated fields
+    then read one mapping instead of rebuilding it for every field.
+    """
+    if isinstance(node, ast.Constant) and type(node.value) in (str, bytes):
+        index = _bounded_index(key, len(node.value))
+        if index is not None:
+            return ast.Constant(value=node.value[index])
+        return None
+    if tables is None:
+        table = _deterministic_mapping(node)
+    else:
+        marker = id(node)
+        if marker not in tables:
+            tables[marker] = _deterministic_mapping(node)
+        table = tables[marker]
+    if table is not None:
+        # str.format parses a digit-only index as an int. [0] reads key 0,
+        # not the string "0". [-1] stays the string "-1" for a dict.
+        if key.isascii() and key.isdigit():
+            try:
+                number = int(key.lstrip('0') or '0')
+            except ValueError:
+                return None
+            if number in table:
+                return table[number]
+            return None
+        if key in table:
+            return table[key]
+        return None
+    sequence = _sequence_literal(node)
+    if sequence is not None:
+        index = _bounded_index(key, len(sequence))
+        if index is not None:
+            return sequence[index]
+    return None
+
+
+def _compose_format_spec(spec: str, lookup, depth: int = 0) -> Optional[str]:
+    """Replace nested fields in a format spec when each field is static.
+
+    `lookup(field)` returns that field's static Python value, or `_MISSING`.
+    It still consumes an automatic field number when the field is empty.
+    None when any field is not static or exceeds the bounded width cap.
+    The depth cap keeps a deep spec off the call stack.
+    """
+    if not spec or "{" not in spec:
+        return spec
+    if depth > 8:
+        return None
+    try:
+        parsed = list(string.Formatter().parse(spec))
+    except ValueError:
+        return None
+    parts = []  # type: List[str]
+    complete = True
+    for literal, field, nested, conversion in parsed:
+        parts.append(literal)
+        if field is None:
+            continue
+        value = lookup(field)
+        nested_text = ""
+        if nested:
+            nested_text = _compose_format_spec(nested, lookup, depth + 1)
+        if value is _MISSING or nested_text is None:
+            complete = False
+            continue
+        if conversion == "r":
+            value = repr(value)
+        elif conversion == "a":
+            value = ascii(value)
+        elif conversion == "s":
+            value = str(value)
+        elif conversion is not None:
+            complete = False
+            continue
+        formatter = _BoundedFormatter()
+        try:
+            text = formatter.format_field(value, nested_text)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            complete = False
+            continue
+        if type(text) is not str or formatter.longer:
+            complete = False
+            continue
+        parts.append(text)
+    if not complete:
+        return None
+    return "".join(parts)
+
+
+def _static_positional_args(call_args: List[ast.AST]) -> List[ast.AST]:
+    """Positional call arguments up to the first non-literal starred unpack."""
+    args = []  # type: List[ast.AST]
+    for arg in call_args:
+        if isinstance(arg, ast.Starred):
+            seq = _sequence_literal(arg.value)
+            if seq is None:
+                break
+            args.extend(seq)
+        else:
+            args.append(arg)
+    return args
+
+
+def _format_selected_values(node: ast.Call) -> List[ast.AST]:
+    """Values a str.format() call writes when the field can be resolved.
+
+    The object the field selects is written. A star in the field name, and a
+    nested field that only fills a format spec, is not that object. An
+    attribute and a non-literal container stay unresolved. A static conversion
+    and format spec run before the value is queued, so `"{:.0s}".format("*")`
+    writes nothing and `"{:.1s}".format("safe*")` writes "s".
+    """
+    template = node.func.value
+    if not isinstance(template, ast.Constant) or type(template.value) is not str:
+        return []
+    try:
+        parsed = list(string.Formatter().parse(template.value))
+    except ValueError:
+        return []
+    args = _static_positional_args(node.args)
+    kwargs = {}  # type: dict
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            table = _deterministic_mapping(keyword.value)
+            if table is None:
+                continue
+            for key, value in table.items():
+                if type(key) is str:
+                    kwargs[key] = value
+        else:
+            kwargs[keyword.arg] = keyword.value
+    auto = None  # type: Optional[bool]
+    conflict = False
+    next_index = 0
+    tables = {}  # type: dict
+    values = []  # type: List[ast.AST]
+
+    def lookup(field_name: str):
+        """Static value of one nested spec field. Consumes an automatic index."""
+        nonlocal auto, conflict, next_index
+        found = _format_field_steps(field_name)
+        if found is None:
+            return _MISSING
+        field_arg, field_steps = found
+        if field_arg == '':
+            if auto is False:
+                conflict = True
+                return _MISSING
+            auto = True
+            if next_index >= len(args):
+                return _MISSING
+            selected = args[next_index]  # type: Optional[ast.AST]
+            next_index += 1
+        elif re.fullmatch(r'[0-9]+', field_arg):
+            if auto is True:
+                conflict = True
+                return _MISSING
+            auto = False
+            index = _bounded_index(field_arg, len(args))
+            selected = args[index] if index is not None else None
+        else:
+            selected = kwargs.get(field_arg)
+        if selected is None:
+            return _MISSING
+        for step_kind, step_text in field_steps:
+            if step_kind == 'attr':
+                return _MISSING
+            selected = _static_item(selected, step_text, tables)
+            if selected is None:
+                return _MISSING
+        return _format_argument(selected)
+
+    for _literal, field, spec, conversion in parsed:
+        if field is None:
+            continue
+        split = _format_field_steps(field)
+        if split is None:
+            continue
+        arg, steps = split
+        # "{}" , "{.name}" and "{[0]}" number the argument automatically.
+        # Named fields may be mixed freely with either automatic or numeric fields.
+        if arg == '':
+            if auto is False:
+                return []
+            auto = True
+            if next_index >= len(args):
+                current = None  # type: Optional[ast.AST]
+            else:
+                current = args[next_index]
+                next_index += 1
+        elif re.fullmatch(r'[0-9]+', arg):
+            if auto is True:
+                return []
+            auto = False
+            index = _bounded_index(arg, len(args))
+            current = args[index] if index is not None else None
+        else:
+            current = kwargs.get(arg)
+        if current is not None:
+            for kind, text in steps:
+                if kind == 'attr':
+                    current = None
+                    break
+                current = _static_item(current, text, tables)
+                if current is None:
+                    break
+        resolved = None
+        if spec and '{' in spec:
+            # "{0:{1}}".format("x", "*<2", name) still writes "x*" when name
+            # is dynamic. Resolve static nested specs and keep later automatic
+            # indexes aligned even when `current` is dynamic or unresolved.
+            resolved = _compose_format_spec(spec, lookup)
+            if conflict:
+                return []
+        if current is None:
+            continue
+        if resolved is not None and _format_argument(current) is not _MISSING:
+            spec = resolved
+        values.append(_limit_format_value(current, spec, conversion))
+    return values
+
+
+# A value this fold cannot build. The caller then keeps the piece-wise walk.
+_MISSING = object()
+
+# A static width above this is not built. The scanner only needs to know
+# whether the result contains "*" or is exactly "*". 1024 is wider than an
+# origin and far below a width that can exhaust memory.
+_MAX_STATIC_FORMAT_WIDTH = 1024
+
+# Same conversions as _PERCENT_SPEC, split so a huge width can be removed
+# before Python builds the padded string.
+_PERCENT_PARTS = re.compile(
+    r'%(?P<key>\([^()]*\))?(?P<flags>[0# +\-]*)(?P<width>\*|\d+)?'
+    r'(?P<prec>\.(?:\*|\d+)?)?(?P<length>[hlL])?(?P<type>[diouxXeEfFgGcrsa%])')
+
+
+def _same_star_text(core: str, star_fill: bool) -> str:
+    """Short text with the same star facts as a wider padded result.
+
+    The real text is longer than `core`. It contains `*` when `core` does,
+    or when the padding character is `*`. It is not exactly `*`.
+    """
+    if star_fill and '*' not in core:
+        if not core:
+            return '**'
+        return core + '*'
+    if core == '*':
+        return '**'
+    return core
+
+
+def _format_width_span(spec: str) -> Tuple[str, Optional[int], int, int]:
+    """Return fill, width, and the width span in a resolved format spec.
+
+    The span is empty when the spec has no static width. A `*` fill is the
+    character before an align sign. The zero flag is not a star.
+    """
+    fill = ' '
+    index = 0
+    if spec and len(spec) >= 2 and spec[1] in _FORMAT_ALIGN:
+        fill = spec[0]
+        index = 2
+    elif spec and spec[0] in _FORMAT_ALIGN:
+        index = 1
+    if index < len(spec) and spec[index] in '+- ':
+        index += 1
+    if index < len(spec) and spec[index] == 'z':
+        index += 1
+    if index < len(spec) and spec[index] == '#':
+        index += 1
+    if (index < len(spec) and spec[index] == '0'
+            and index + 1 < len(spec) and spec[index + 1].isascii() and spec[index + 1].isdigit()):
+        if fill == ' ':
+            fill = '0'
+        index += 1
+    start = index
+    while index < len(spec) and spec[index].isascii() and spec[index].isdigit():
+        index += 1
+    if index == start:
+        return fill, None, start, start
+    return fill, int(spec[start:index].lstrip('0') or '0'), start, index
+
+
+def _strip_format_width(spec: str) -> str:
+    """The spec with its static width removed. Precision and type stay."""
+    _fill, width, start, end = _format_width_span(spec)
+    if width is None:
+        return spec
+    return spec[:start] + spec[end:]
+
+
+def _format_precision(spec: str) -> Tuple[Optional[int], str]:
+    """Static precision and the type that follows it.
+
+    The type is the remainder of the spec. Precision is None when the spec
+    has no dot, or the dot has no digits.
+    """
+    _fill, _width, _start, end = _format_width_span(spec)
+    index = end
+    if index < len(spec) and spec[index] in ',_':
+        index += 1
+    if index >= len(spec) or spec[index] != '.':
+        return None, spec[index:]
+    index += 1
+    start = index
+    while index < len(spec) and spec[index].isascii() and spec[index].isdigit():
+        index += 1
+    if index == start:
+        return None, spec[index:]
+    return int(spec[start:index].lstrip('0') or '0'), spec[index:]
+
+
+def _set_precision(spec: str, precision: int) -> str:
+    """The spec with its static precision digits replaced."""
+    _fill, _width, _start, end = _format_width_span(spec)
+    index = end
+    if index < len(spec) and spec[index] in ',_':
+        index += 1
+    if index >= len(spec) or spec[index] != '.':
+        return spec
+    index += 1
+    start = index
+    while index < len(spec) and spec[index].isascii() and spec[index].isdigit():
+        index += 1
+    if index == start:
+        return spec
+    return spec[:start] + str(precision) + spec[index:]
+
+
+def _is_real_number(value: object) -> bool:
+    """True for int, float, and bool (which formats numerically for f/e/g/%)."""
+    return isinstance(value, (int, float))
+
+
+def _format_has_alt(spec: str) -> bool:
+    """True when a resolved format spec sets the `#` alternate-form flag."""
+    index = 0
+    if spec and len(spec) >= 2 and spec[1] in _FORMAT_ALIGN:
+        index = 2
+    elif spec and spec[0] in _FORMAT_ALIGN:
+        index = 1
+    if index < len(spec) and spec[index] in '+- ':
+        index += 1
+    if index < len(spec) and spec[index] == 'z':
+        index += 1
+    return index < len(spec) and spec[index] == '#'
+
+
+def _presentation_length(value: object, spec: str) -> Optional[int]:
+    """Length of a numeric presentation with precision, without building a long one.
+
+    Handles `f`, `F`, `e`, `E`, `%`, and alternate-form `#g`, `#G`, and
+    default float `#` specs where trailing zeros are kept. None otherwise.
+    """
+    if not _is_real_number(value):
+        return None
+    number = float(value)
+    index = 0
+    if spec and len(spec) >= 2 and spec[1] in _FORMAT_ALIGN:
+        index = 2
+    elif spec and spec[0] in _FORMAT_ALIGN:
+        index = 1
+    sign = ''
+    if index < len(spec) and spec[index] in '+- ':
+        sign = spec[index]
+    alt = False
+    coerce_zero = False
+    cursor = index
+    if cursor < len(spec) and spec[cursor] in '+- ':
+        cursor += 1
+    if cursor < len(spec) and spec[cursor] == 'z':
+        coerce_zero = True
+        cursor += 1
+    if cursor < len(spec) and spec[cursor] == '#':
+        alt = True
+    _fill, _width, _start, end = _format_width_span(spec)
+    grouping = end < len(spec) and spec[end] in ',_'
+    precision, type_char = _format_precision(spec)
+    if precision is None:
+        return None
+    type0 = type_char[:1] if type_char else ''
+    upper = type0 in ('F', 'E', 'G')
+    if type0 == '%':
+        number = number * 100.0
+        type0 = 'f'
+        percent = True
+    else:
+        percent = False
+    general_alt = alt and (type_char in ('g', 'G') or (type_char == '' and type(value) is float))
+    if type0 not in ('f', 'F', 'e', 'E') and not general_alt:
+        return None
+    special = _special_number_length(number, sign, upper)
+    if special is not None:
+        return special + (1 if percent else 0)
+    negative = number < 0.0 or (not coerce_zero and number == 0.0 and format(number, 'f').startswith('-'))
+    if general_alt:
+        sig_digits = max(precision, 1)
+        if number == 0.0:
+            exp_str = '+00'
+            exp = 0
+        else:
+            probe_prec = min(sig_digits - 1, 800)
+            probe = format(abs(number), '.' + str(probe_prec) + 'e')
+            exp_str = probe.split('e', 1)[1]
+            exp = int(exp_str)
+        fixed_limit = sig_digits - 1 if type_char == '' else sig_digits
+        if -4 <= exp < fixed_limit:
+            if exp >= 0:
+                body = sig_digits + 1
+                if grouping and exp >= 3:
+                    body += exp // 3
+            else:
+                body = sig_digits + 1 - exp
+        else:
+            body = sig_digits + 1 + 1 + len(exp_str)
+    elif type0 in ('e', 'E'):
+        probe_prec = min(precision, 800)
+        probe = format(abs(number), '.' + str(probe_prec) + 'e')
+        exponent = probe.split('e', 1)[1]
+        mantissa = 1 + ((1 + precision) if precision else (1 if alt else 0))
+        body = mantissa + 1 + len(exponent)
+    else:
+        probe_prec = precision if precision <= 800 else 800
+        text = format(abs(number), '.' + str(probe_prec) + 'f')
+        int_part, _dot, _frac = text.partition('.')
+        if precision > 800:
+            body = len(int_part) + 1 + precision
+        else:
+            body = len(text)
+        if precision == 0 and alt:
+            body += 1
+        if grouping and len(int_part) > 1:
+            body += (len(int_part) - 1) // 3
+    if negative or sign in ('+', ' '):
+        body += 1
+    if percent:
+        body += 1
+    return body
+
+
+def _special_number_length(number: float, sign: str, upper: bool) -> Optional[int]:
+    """Length of nan or inf, or None when the number is finite."""
+    if number != number:
+        body = 'NAN' if upper else 'nan'
+        return len(body) + (1 if sign in ('+', ' ') else 0)
+    if number == float('inf') or number == float('-inf'):
+        body = 'INF' if upper else 'inf'
+        if number < 0 or sign in ('+', ' '):
+            return len(body) + 1
+        return len(body)
+    return None
+
+
+class _BoundedFormatter(string.Formatter):
+    """Format like str.format, without building a static pad past the cap.
+
+    `longer` is true when the real text is wider than the text returned.
+    `star_fill` is true when that pad character is `*`. A fixed precision
+    above the cap is not built either.
+    """
+
+    def __init__(self) -> None:
+        self.longer = False
+        self.star_fill = False
+
+    def format_field(self, value: object, format_spec: str) -> object:
+        fill, width, _start, _end = _format_width_span(format_spec)
+        precision, type_char = _format_precision(format_spec)
+        type0 = type_char[:1] if type_char else ''
+        safe = format_spec
+        general_float = type_char in ('g', 'G') or (type_char == '' and type(value) is float)
+        alt_general = general_float and _format_has_alt(format_spec)
+        if (precision is not None and precision > _MAX_STATIC_FORMAT_WIDTH
+                and general_float and not alt_general and _is_real_number(value)):
+            # A float has fewer than 768 exact significant digits, so this cap
+            # does not change non-alternate g text. The huge precision is not built.
+            safe = _set_precision(safe, _MAX_STATIC_FORMAT_WIDTH)
+        huge_fixed = (
+            precision is not None and precision > _MAX_STATIC_FORMAT_WIDTH
+            and (type0 in ('f', 'F', 'e', 'E', '%') or alt_general) and _is_real_number(value))
+        if huge_fixed:
+            safe = _set_precision(safe, 6)
+            if width is not None:
+                safe = _strip_format_width(safe)
+        elif width is not None and width > _MAX_STATIC_FORMAT_WIDTH:
+            safe = _strip_format_width(safe)
+        if safe == format_spec:
+            return super().format_field(value, format_spec)
+        piece = super().format_field(value, safe)
+        if type(piece) is not str:
+            return piece
+        if huge_fixed:
+            core = _presentation_length(value, format_spec)
+            if width is not None and core is not None and width > core:
+                self.longer = True
+                if fill == '*':
+                    self.star_fill = True
+            return piece
+        if width is not None and width > len(piece):
+            self.longer = True
+            if fill == '*':
+                self.star_fill = True
+        return piece
+
+
+def _percent_cap(template: str, operand: object) -> Tuple[bool, Optional[str]]:
+    """Format a %-operation whose static width or precision exceeds the cap.
+
+    The first result is false when every width and numeric precision is
+    small enough to format directly. Otherwise the second result is short
+    text with the same star facts, or None when the operation fails.
+    A numeric precision writes digits, not `*`.
+    """
+    values = list(operand) if isinstance(operand, tuple) else None
+    cursor = 0
+    position = 0
+    pieces = []  # type: List[str]
+    saw_wide = False
+    while True:
+        index = template.find('%', position)
+        if index < 0:
+            pieces.append(template[position:])
+            break
+        pieces.append(template[position:index])
+        match = _PERCENT_PARTS.match(template, index)
+        if match is None:
+            return (saw_wide, None)
+        position = match.end()
+        if match.group(0) == '%%':
+            pieces.append('%%')
+            continue
+        width = match.group('width')
+        width_text = width or ''
+        if width and width.isascii() and width.isdigit() and _decimal_exceeds(width, _MAX_STATIC_FORMAT_WIDTH):
+            saw_wide = True
+            width_text = ''
+        elif width == '*':
+            if values is None or cursor >= len(values):
+                return (saw_wide, None)
+            raw = values[cursor]
+            if type(raw) is int and abs(raw) > _MAX_STATIC_FORMAT_WIDTH:
+                saw_wide = True
+                values[cursor] = 0
+            cursor += 1
+        prec = match.group('prec') or ''
+        prec_text = prec
+        type_char = match.group('type')
+        numeric = type_char in 'diouxXeEfFgG'
+        if prec == '.*' and values is not None:
+            if cursor < len(values):
+                raw = values[cursor]
+                if type(raw) is int and raw > _MAX_STATIC_FORMAT_WIDTH and numeric:
+                    saw_wide = True
+                    values[cursor] = 6 if type_char in 'eEfFgG' else 0
+            cursor += 1
+        elif (prec.startswith('.') and prec[1:].isascii() and prec[1:].isdigit() and numeric
+              and _decimal_exceeds(prec[1:], _MAX_STATIC_FORMAT_WIDTH)):
+            saw_wide = True
+            prec_text = '.6' if type_char in 'eEfFgG' else '.0'
+        if values is not None and not match.group('key'):
+            cursor += 1
+        pieces.append(
+            '%' + (match.group('key') or '') + (match.group('flags') or '')
+            + width_text + prec_text + (match.group('length') or '') + type_char)
+    if not saw_wide:
+        return (False, None)
+    safe = ''.join(pieces)
+    try:
+        if isinstance(operand, tuple):
+            rendered = safe % tuple(values)
+        else:
+            rendered = safe % operand
+    except (TypeError, ValueError, OverflowError, KeyError, IndexError, RecursionError):
+        return (True, None)
+    if type(rendered) is not str:
+        return (True, None)
+    return (True, _same_star_text(rendered, False))
+
+
+def _format_argument(node: ast.AST, depth: int = 0):
+    """A Python value for one fully static operand, or `_MISSING`.
+
+    A list stays a list, so `"%s" % ["*"]` has one operand. A tuple stays a
+    tuple. A dict is a mapping. A unary minus of an integer is that integer.
+    """
+    if depth > 32:
+        return _MISSING
+    number = _static_int(node)
+    if number is not None:
+        return number
+    real = _static_float(node)
+    if real is not None:
+        return real
+    if isinstance(node, ast.Constant):
+        if type(node.value) in (str, bytes, float, bool, type(None)):
+            return node.value
+        return _MISSING
+    if isinstance(node, ast.Dict):
+        table = _mapping_literal(node)
+        if table is None:
+            return _MISSING
+        built = {}  # type: dict
+        for key, value in table.items():
+            got = _format_argument(value, depth + 1)
+            if got is _MISSING:
+                return _MISSING
+            built[key] = got
+        return built
+    if isinstance(node, (ast.List, ast.Tuple)):
+        if any(isinstance(item, ast.Starred) for item in node.elts):
+            return _MISSING
+        items = []  # type: list
+        for item in node.elts:
+            got = _format_argument(item, depth + 1)
+            if got is _MISSING:
+                return _MISSING
+            items.append(got)
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        return items
+    return _MISSING
+
+
+def _percent_used_dict(template: str, right: ast.Dict) -> Optional[dict]:
+    """Build a static mapping containing only keys referenced by `template`.
+
+    Returns None when any conversion is unkeyed, uses `*` width/precision, is
+    malformed, or references a key whose value is not statically known.
+    """
+    keys = []  # type: List[str]
+    pos = 0
+    while True:
+        index = template.find('%', pos)
+        if index < 0:
+            break
+        match = _PERCENT_PARTS.match(template, index)
+        if match is None:
+            return None
+        pos = match.end()
+        if match.group('type') == '%':
+            continue
+        raw_key = match.group('key')
+        if raw_key is None:
+            return None
+        if match.group('width') == '*' or match.group('prec') == '.*':
+            return None
+        keys.append(raw_key[1:-1])
+    table = _deterministic_mapping(right)
+    if table is None:
+        return None
+    needed = {}  # type: dict
+    for key in keys:
+        if key in needed:
+            continue
+        if key not in table:
+            return None
+        got = _format_argument(table[key])
+        if got is _MISSING:
+            return None
+        needed[key] = got
+    return needed
+
+
+def _percent_rendered(node: ast.BinOp) -> Optional[str]:
+    """The string a static %-operation writes, or None.
+
+    A tuple on the right is unpacked. Any other operand, including a list,
+    is one value. Unused keys in a mapping literal do not prevent static
+    evaluation when all referenced keys are statically known.
+    A static width above the cap is not built. The result still says whether
+    the real text contains `*` or is exactly `*`.
+    """
+    template = node.left
+    if not isinstance(template, ast.Constant) or type(template.value) is not str:
+        return None
+    right = node.right
+    if isinstance(right, ast.Tuple) and not any(isinstance(item, ast.Starred) for item in right.elts):
+        items = []  # type: list
+        for item in right.elts:
+            got = _format_argument(item)
+            if got is _MISSING:
+                return None
+            items.append(got)
+        operand = tuple(items)  # type: object
+    else:
+        operand = _format_argument(right)
+        if operand is _MISSING:
+            if isinstance(right, ast.Dict):
+                operand = _percent_used_dict(template.value, right)
+                if operand is None:
+                    return None
+            else:
+                return None
+    capped, bounded = _percent_cap(template.value, operand)
+    if capped:
+        return bounded
+    try:
+        rendered = template.value % operand
+    except (TypeError, ValueError, OverflowError, KeyError, IndexError, RecursionError):
+        return None
+    if type(rendered) is not str:
+        return None
+    return rendered
+
+
+def _format_rendered(node: ast.Call) -> Optional[str]:
+    """The string a statically resolvable str.format() call writes, or None.
+
+    Resolves only the arguments and container entries referenced by the
+    template (including nested format specs), so unused dynamic arguments
+    still allow exact evaluation (including for collection elements).
+    A static width above the cap is not built. The result still says whether
+    the real text contains `*` or is exactly `*`.
+    """
+    template = node.func.value
+    if not isinstance(template, ast.Constant) or type(template.value) is not str:
+        return None
+    try:
+        parsed = list(string.Formatter().parse(template.value))
+    except ValueError:
+        return None
+    args = _static_positional_args(node.args)
+    kwargs = {}  # type: dict
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            if isinstance(keyword.value, (ast.Constant, ast.List, ast.Tuple, ast.Set)):
+                return None
+            table = _deterministic_mapping(keyword.value)
+            if table is None:
+                continue
+            for key, value in table.items():
+                if type(key) is not str or key in kwargs:
+                    return None
+                kwargs[key] = value
+        else:
+            if keyword.arg in kwargs:
+                return None
+            kwargs[keyword.arg] = keyword.value
+    auto = None  # type: Optional[bool]
+    next_index = 0
+    tables = {}  # type: dict
+
+    def resolve_field(field_name: str):
+        nonlocal auto, next_index
+        found = _format_field_steps(field_name)
+        if found is None:
+            return _MISSING
+        field_arg, field_steps = found
+        if field_arg == '':
+            if auto is False:
+                return _MISSING
+            auto = True
+            if next_index >= len(args):
+                return _MISSING
+            current = args[next_index]  # type: Optional[ast.AST]
+            next_index += 1
+        elif re.fullmatch(r'[0-9]+', field_arg):
+            if auto is True:
+                return _MISSING
+            auto = False
+            index = _bounded_index(field_arg, len(args))
+            if index is None:
+                return _MISSING
+            current = args[index]
+        else:
+            current = kwargs.get(field_arg)
+            if current is None:
+                return _MISSING
+        for step_idx, (step_kind, step_text) in enumerate(field_steps):
+            if step_kind == 'attr':
+                value = _format_argument(current)
+                if value is _MISSING:
+                    return _MISSING
+                for rem_kind, rem_text in field_steps[step_idx:]:
+                    try:
+                        if rem_kind == 'attr':
+                            value = getattr(value, rem_text)
+                        else:
+                            if rem_text.isascii() and rem_text.isdigit():
+                                idx_key = int(rem_text.lstrip('0') or '0')
+                            else:
+                                idx_key = rem_text
+                            value = value[idx_key]
+                    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+                        return _MISSING
+                return value
+            current = _static_item(current, step_text, tables)
+            if current is None:
+                return _MISSING
+        return _format_argument(current)
+
+    parts = []  # type: List[str]
+    longer = False
+    star_fill = False
+    for literal, field, spec, conversion in parsed:
+        parts.append(literal)
+        if field is None:
+            continue
+        value = resolve_field(field)
+        if value is _MISSING:
+            return None
+        resolved_spec = spec or ''
+        if resolved_spec and '{' in resolved_spec:
+            composed = _compose_format_spec(resolved_spec, resolve_field)
+            if composed is None:
+                return None
+            resolved_spec = composed
+        if conversion == 'r':
+            value = repr(value)
+        elif conversion == 'a':
+            value = ascii(value)
+        elif conversion == 's':
+            value = str(value)
+        elif conversion is not None:
+            return None
+        formatter = _BoundedFormatter()
+        try:
+            text = formatter.format_field(value, resolved_spec)
+        except (TypeError, ValueError, OverflowError, KeyError, IndexError, RecursionError):
+            return None
+        if type(text) is not str:
+            return None
+        if formatter.longer:
+            longer = True
+            if formatter.star_fill:
+                star_fill = True
+        parts.append(text)
+    rendered = ''.join(parts)
+    if longer:
+        return _same_star_text(rendered, star_fill)
+    return rendered
+
+
+def _limit_format_value(node: ast.AST, spec: Optional[str], conversion: Optional[str]) -> ast.AST:
+    """The text a static format field writes, when that text is static.
+
+    The conversion runs first. The format spec then formats that value.
+    `"{:.0s}".format("*")` is empty. `"{:.1s}".format("safe*")` is "s".
+    `"{!r:.1}".format("*")` is "'". `"{0:c}".format(42)` is "*".
+    A spec that does not apply leaves the converted text when a string
+    value exists, or the original node otherwise.
+    """
+    value = _format_argument(node)
+    if value is _MISSING:
+        return node
+    if conversion == 'r':
+        converted = repr(value)  # type: object
+    elif conversion == 'a':
+        converted = ascii(value)
+    elif conversion == 's':
+        converted = str(value)
+    elif conversion is None:
+        converted = value
+    else:
+        return node
+    formatter = _BoundedFormatter()
+    try:
+        limited = formatter.format_field(converted, spec or '')
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        if type(converted) is str:
+            if isinstance(node, ast.Constant) and type(node.value) is str and converted == node.value:
+                return node
+            return ast.Constant(value=converted)
+        return node
+    if type(limited) is not str:
+        return node
+    if formatter.longer:
+        limited = _same_star_text(limited, formatter.star_fill)
+    return ast.Constant(value=limited)
+
+
+def _template_output(template: ast.AST, literal_text) -> ast.AST:
+    """Replace a constant formatting template with the text it emits, so a
+    "*" that the formatting consumes (%*s, {0[*]}) is not followed. Keep the
+    raw template when it is not a constant string or does not parse."""
+    if isinstance(template, ast.Constant) and isinstance(template.value, str):
+        text = literal_text(template.value)
+        if text is not None:
+            return ast.Constant(value=text)
+    return template
 
 
 def wildcard_origin_line(line: str, js: bool = False) -> bool:
