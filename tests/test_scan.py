@@ -1481,6 +1481,76 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.check_file('x.js', call + '\nnew StreamableHTTPServerTransport({});', 0)
 
+    def test_codex_call_in_static_or_labeled_block_still_guards(self) -> None:
+        # A class static block and a labeled block are statement blocks, so
+        # "name()" followed by a block there is a call, not a method.
+        for call in ('class A { static { createMcpExpressApp()\n{} } }',
+                     'outer: { createMcpExpressApp()\n{} }',
+                     'function f() {\n  outer: {\n    hostHeaderValidation(opts)\n    {}\n  }\n}',
+                     'switch (x) { default: { createMcpExpressApp()\n{} } }',
+                     'setup()\nouter: { createMcpExpressApp()\n{} }',
+                     'a: b: { createMcpExpressApp()\n{} }',
+                     'class A { static { outer: { createMcpExpressApp()\n{} } } }',
+                     'if (cond) noop(); else outer: { createMcpExpressApp()\n{} }',
+                     'do outer: { createMcpExpressApp()\n{} } while (false);'):
+            with self.subTest(call=call):
+                self.check_file('x.js', call + '\nnew StreamableHTTPServerTransport({});', 0)
+        # A key, a ternary branch or a typed member before "{" is not a
+        # label, so a method or member signature there stays a declaration.
+        for decl in ('const o = { a: { createMcpExpressApp() {} } };',
+                     'const o = c ? a : { createMcpExpressApp() {} };',
+                     'foo({ a: { createMcpExpressApp() {} } });',
+                     'interface I { a: string; b: { createMcpExpressApp(): App } }',
+                     'type T = {\n  a: string\n  b: { createMcpExpressApp(): App }\n}',
+                     'let x: { createMcpExpressApp(): App };',
+                     'class A { x = 1; b: { createMcpExpressApp(): void } }',
+                     'class A { static createMcpExpressApp() {} }',
+                     'type F = () => { a: { createMcpExpressApp(): App } }',
+                     'type F = () => { createMcpExpressApp(): App }',
+                     'type F = [() => { createMcpExpressApp(): App }]',
+                     'type F = [string, () => { a: { createMcpExpressApp(): App } }]',
+                     'type F = [fn: () => { createMcpExpressApp(): App }]',
+                     'type F = [[() => { createMcpExpressApp(): App }]]',
+                     'type F = [{ enableDnsRebindingProtection: true }]',
+                     'const f: [() => { createMcpExpressApp(): App }] = impl;',
+                     'interface I { (): [() => { createMcpExpressApp(): App }] }',
+                     'const f: () => { a: { createMcpExpressApp(): App } } = impl;',
+                     'function g(cb: () => { a: { createMcpExpressApp(): App } }) {}',
+                     'interface I { f: () => { a: { createMcpExpressApp(): App } } }',
+                     'class C { f: () => { a: { createMcpExpressApp(): App } } }',
+                     'const f = x as () => { a: { createMcpExpressApp(): App } };',
+                     'type F = (() => { a: { createMcpExpressApp(): App } }) | null;',
+                     'const f: <T>(x: T) => { a: { createMcpExpressApp(): App } } = impl;',
+                     'const f: new () => { a: { createMcpExpressApp(): App } } = impl;',
+                     'const f: () => () => { a: { createMcpExpressApp(): App } } = impl;',
+                     'const f = (x: number): (() => { a: { createMcpExpressApp(): App } }) => impl;',
+                     'const f: () => { enableDnsRebindingProtection: true } = impl;'):
+            with self.subTest(decl=decl):
+                self.check_file('x.ts', decl + '\nnew StreamableHTTPServerTransport({});', 1)
+        # Runtime arrow functions with labeled blocks still execute calls.
+        for call in ('const f = () => { outer: { createMcpExpressApp()\n{} } };',
+                     'const o = { f: () => { outer: { createMcpExpressApp()\n{} } } };',
+                     'const arr = [() => { outer: { createMcpExpressApp()\n{} } }];',
+                     'const f = (x: number): (Foo) => { outer: { createMcpExpressApp()\n{} } };',
+                     'const f = (a: number) => (b: number) => { outer: { createMcpExpressApp()\n{} } };',
+                     "type T = 'a'\n() => { outer: { createMcpExpressApp()\n{} } }"):
+            with self.subTest(call=call):
+                self.check_file('x.ts', call + '\nnew StreamableHTTPServerTransport({});', 0)
+
+    def test_codex_deep_label_chain_stays_iterative(self) -> None:
+        source = 'x = ' + '{a: ' * 3000 + '{ createMcpExpressApp() {} }' + '}' * 3000
+        started = time.process_time()
+        self.check_file('x.js', source + '\nnew StreamableHTTPServerTransport({});', 1)
+        self.assertLess(time.process_time() - started, 5.0)
+
+    def test_codex_scalar_string_repetition_is_one_value(self) -> None:
+        # "*" * 0 and "*" * -1 are the empty string, which has no "*".
+        for value in ('"*" * 0', '"*" * -1', '"*" * -2', '-1 * "*"', '["*" * 0]', '["*" * -1]',
+                      '"*" * False', '("*" * 2) * 0'):
+            with self.subTest(value=value):
+                source = 'allow_origins = {}\n'.format(value)
+                self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', source)))
+
     def test_transport_guard_calls_still_guard(self) -> None:
         for call in ('const app = createMcpExpressApp();',
                      'app.use(hostHeaderValidation(["localhost"]));',
