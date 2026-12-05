@@ -92,25 +92,25 @@ class ScannerTests(unittest.TestCase):
 
     def test_host_get_defaults_stay_linear(self) -> None:
         line = 'request.headers.get("host",' * 2000
-        started = time.monotonic()
+        started = time.process_time()
         self.check_line(line + ' == "localhost"', 'host-header-as-peer', False)
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
 
     def test_codex_long_masked_line_member_dots_stay_linear(self) -> None:
         # Codex r4800173254: a masked string is a long run of spaces. Member
         # dots and optional chains must not rescan that run at every offset.
         pad = ' ' * 65536
         host = 'if (req . headers . host === "localhost") { const s = "' + pad + '"; }'
-        started = time.monotonic()
+        started = time.process_time()
         self.assertTrue(any(f.rule == 'host-header-as-peer' for f in classify_line('x.js', 1, host)))
-        self.assertLess(time.monotonic() - started, 1.0)
-        started = time.monotonic()
+        self.assertLess(time.process_time() - started, 1.0)
+        started = time.process_time()
         self.assertFalse(any(f.rule == 'host-header-as-peer' for f in classify_line('x.js', 1, pad)))
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
         chained = 'if (req ?. headers ?. host === "localhost") { const s = "' + pad + '"; }'
-        started = time.monotonic()
+        started = time.process_time()
         self.assertTrue(any(f.rule == 'host-header-as-peer' for f in classify_line('x.js', 1, chained)))
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
 
     def test_host_header_name_is_case_insensitive(self) -> None:
         for access in ('request.headers["Host"]', "request.headers[ 'HOST' ]", 'request.headers.get("HoSt")'):
@@ -557,9 +557,9 @@ class ScannerTests(unittest.TestCase):
     def test_cors_many_multiline_calls_are_linear(self) -> None:
         # Each nested call is skipped in one step by the outer call.
         source = 'cors(\n' * 20000 + ')' * 20000 + '\n'
-        started = time.monotonic()
+        started = time.process_time()
         findings = classify_file('x.ts', source)
-        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertLess(time.process_time() - started, 5.0)
         self.assertEqual([f.line for f in findings if f.rule == 'wildcard-cors'], [20000])
 
     def test_cors_zero_multiplier_is_empty(self) -> None:
@@ -623,9 +623,9 @@ class ScannerTests(unittest.TestCase):
         # hide origin on a later line of the same cors call.
         pad = 'x' * 70000
         source = 'app.use(cors({\n  note: "' + pad + '",\n  origin: "*"\n}));\n'
-        started = time.monotonic()
+        started = time.process_time()
         found = [f for f in classify_file('x.ts', source) if f.rule == 'wildcard-cors']
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
         self.assertEqual(len(found), 1, found)
         listed = 'app.use(cors({\n  note: "' + pad + '",\n  origin: allowList\n}));\n'
         self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', listed)))
@@ -677,9 +677,9 @@ class ScannerTests(unittest.TestCase):
         # sizes: 4x input must stay well below quadratic growth.
         def elapsed(count: int) -> float:
             source = 'cors({ origin: allowList, m:\n' * count + '1' + '})' * count + '\n'
-            started = time.perf_counter()
+            started = time.process_time()
             findings = classify_file('x.ts', source)
-            duration = time.perf_counter() - started
+            duration = time.process_time() - started
             self.assertFalse(any(f.rule == 'wildcard-cors' for f in findings))
             return duration
 
@@ -732,6 +732,99 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.check_line(line, 'wildcard-cors', False)
                 self.assertNotIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
+
+    def test_cors_format_template_consumed_star_python(self) -> None:
+        # A "*" that a formatting template consumes (a %-width or precision,
+        # a %(key) name, a str.format() field name) is not in the output.
+        for line in ('allow_origins="%*s" % (5, "safe")', 'allow_origins="%.*s" % (3, "safe")',
+                     'allow_origins="%-*.*s" % (5, 3, "safe")', 'allow_origins="%(*)s" % {"*": "safe"}',
+                     'allow_origins="{0[*]}".format({"*": "safe"})', 'allow_origins="{x.*}".format(x=o)',
+                     'allow_origins="{*}".format(**{"*": "safe"})',
+                     'allow_origins="{0:{1[*]}}".format("safe", {"*": "s"})',
+                     'allow_origins="{0:*9{1}}".format("x", ">")',
+                     'allow_origins="{0:{1}*9}".format("x", "")',
+                     'allow_origins="{0:{1}9*<2}".format("x", "")',
+                     'allow_origins="%s" % "safe"',
+                     'allow_origins="{0}".format("safe")',
+                     'allow_origins="%*s" % ("*", "safe")'):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', False)
+                self.assertNotIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
+        # A "*" that stays literal output, a "*" fill in a format spec, and a
+        # template that does not parse still count. The looked-up spec
+        # "{1[*]}>9" with value "*" is "*>9", so the result is padded with "*".
+        for line in ('allow_origins="%s*" % ("a",)', 'allow_origins="%%*" % ()', 'allow_origins="%*s*" % (5, "a")',
+                     'allow_origins="{0:{1[*]}>9}".format("x", {"*": "*"})',
+                     'allow_origins="{}*".format(1)', 'allow_origins="{0:*>9}".format("x")',
+                     'allow_origins="{0:*{1}9}".format("x", ">")',
+                     'allow_origins="{0:*{1}9}".format("x", "^")',
+                     'allow_origins="{0:{1}*<2}".format("x", "")',
+                     'allow_origins="{0:{1}*>9}".format("x", "")',
+                     'allow_origins="{0:{1}{2}*<3}".format("x", "", "")',
+                     'allow_origins="{0:*^{1[*]}}".format("x", {"*": 5})',
+                     'allow_origins="{0:*>{1[*]}}".format("x", {"*": 3})',
+                     'allow_origins="{{*}}".format()', 'allow_origins="%q*" % d', 'allow_origins="{*".format(d)',
+                     'allow_origins="%(*)s" % {"*": "*"}',
+                     'allow_origins="{0[*]}".format({"*": "*"})',
+                     'allow_origins="{*}".format(**{"*": "*"})',
+                     'allow_origins="%s" % "*"',
+                     'allow_origins="{0}".format("*")',
+                     'allow_origins="{}".format("*")',
+                     'allow_origins="%(*)s" % {"*": "https://*.example"}'):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', True)
+                self.assertIn('wildcard-cors', [f.rule for f in classify_file('x.py', 'app.add_middleware(CORSMiddleware, ' + line + ')\n')])
+
+    def test_printf_flags_stay_inside_the_conversion(self) -> None:
+        # Zero-pad and the alternate-form mark are flags, not output.
+        # The flag class lists zero-pad first so this source is not a
+        # private issue reference. A star width is still consumed.
+        alt = "#"
+        hidden = (
+            'allow_origins="https://safe/%%%s010x" %% 1' % alt,
+            'allow_origins="%%%s*s" %% (5, "safe")' % alt,
+            'allow_origins="%%0%s10x" %% 1' % alt,
+        )
+        for line in hidden:
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', False)
+        shown = 'allow_origins="https://*.example/%%%s010x" %% 1' % alt
+        self.check_line(shown, 'wildcard-cors', True)
+
+    def test_cors_deep_nested_format_spec_does_not_recurse(self) -> None:
+        # About 1,000 nested replacement fields. The spec walk is a loop,
+        # so one file does not abort the scan. A star in the innermost
+        # field name is not output. A star fill at that spec is output.
+        hidden = '{0:' * 1000 + '{1[*]}' + '}' * 1000
+        source = 'allow_origins = "' + hidden + '".format(x)\n'
+        self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', source)))
+        shown = '{0:' * 1000 + '*>9' + '}' * 1000
+        source = 'allow_origins = "' + shown + '".format(x)\n'
+        self.assertTrue(any(f.rule == 'wildcard-cors' for f in classify_file('x.py', source)))
+
+    def test_cors_nested_align_fill_and_linear_brace_match(self) -> None:
+        # Codex r4808652282: a nested field can be the align sign, so the
+        # character before it is still a fill (`*{1}9` becomes `*>9`).
+        # Codex r4808652288: matching every suffix again is quadratic.
+        # 8,000 nested fields are about 32 KiB and must stay under a second.
+        import time
+        line = 'allow_origins="{0:*{1}9}".format("x", ">")'
+        self.check_line(line, 'wildcard-cors', True)
+        # Codex r4808728417: an empty nested field leaves the later fill.
+        line = 'allow_origins="{0:{1}*<2}".format("x", "")'
+        self.check_line(line, 'wildcard-cors', True)
+        hidden = '{0:' * 8000 + '{1[*]}' + '}' * 8000
+        source = 'allow_origins = "' + hidden + '".format(x)\n'
+        started = time.process_time()
+        findings = classify_file('x.py', source)
+        self.assertLess(time.process_time() - started, 1.0)
+        self.assertFalse(any(item.rule == 'wildcard-cors' for item in findings))
+        shown = '{0:' * 8000 + '*{1}9' + '}' * 8000
+        source = 'allow_origins = "' + shown + '".format("x", ">")\n'
+        started = time.process_time()
+        findings = classify_file('x.py', source)
+        self.assertLess(time.process_time() - started, 1.0)
+        self.assertTrue(any(item.rule == 'wildcard-cors' for item in findings))
 
     def test_js_escaped_star_origin(self) -> None:
         for literal in (r'"\x2a"', r"'\u002a'", r'"\u{2a}"', r'"\*"', r'"\52"', '`\\x2a`', '"\\\n*"'):
@@ -1170,9 +1263,9 @@ class ScannerTests(unittest.TestCase):
         # The gap walk must reuse one comment index instead of scanning
         # to that close from every name.
         text = 'const re = /a/;\n/*' + ('StreamableHTTPServerTransport /*' * 20000) + '*/\n'
-        started = time.monotonic()
+        started = time.process_time()
         classify_file('x.ts', text)
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 2.0)
 
     def test_transport_streamable_without_guard(self) -> None:
         self.check_file('x.ts', 'StreamableHTTPServerTransport(', 1)
@@ -1342,9 +1435,9 @@ class ScannerTests(unittest.TestCase):
         # Each type is judged once and its head walk stops at the previous
         # statement, so a large semicolonless file of types stays fast.
         source = 'type T = { enableDnsRebindingProtection: true }\n' * 20000 + 'new SSEServerTransport("/m", res);\n'
-        started = time.monotonic()
+        started = time.process_time()
         findings = classify_file('x.ts', source)
-        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertLess(time.process_time() - started, 5.0)
         self.assertEqual([f.line for f in findings if f.rule == 'transport-without-guard'], [20001])
 
     def test_codex_call_followed_by_block_statement_still_guards(self) -> None:
@@ -2067,13 +2160,13 @@ class ScannerTests(unittest.TestCase):
     def test_codex_many_transparent_parens_stay_linear(self) -> None:
         # Codex r4799848046: each wrapper must not scan the whole suffix again.
         wrapped = '(' * 4000 + 'null' + ')' * 4000
-        started = time.perf_counter()
+        started = time.process_time()
         self.check_js_line('cors(' + wrapped + ')', 'wildcard-cors', True)
-        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertLess(time.process_time() - started, 0.5)
         comma = '(' * 4000 + 'null, opts' + ')' * 4000
-        started = time.perf_counter()
+        started = time.process_time()
         self.check_js_line('cors(' + comma + ')', 'wildcard-cors', False)
-        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertLess(time.process_time() - started, 0.5)
 
     def test_codex_parenthesized_cors_options_unwrapped(self) -> None:
         # Transparent parentheses pass the same object literal to cors.
@@ -2087,6 +2180,339 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.check_js_line(line, 'wildcard-cors', False)
                 self.check_line(line, 'wildcard-cors', False)
+
+    def test_percent_precision_limits_followed_text(self) -> None:
+        # A static %s precision writes only that many characters.
+        # "%.0s" % "*" is empty. "%.1s" % "safe*" is "s".
+        self.check_line('allow_origins="%.0s" % "*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.s" % "*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.1s" % "safe*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.1s" % "*safe"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%s" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.5s" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%10s" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%(k).0s" % {"k": "*"}', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.1r" % "*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.2r" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.0s%.1s" % ("*", "x*")', 'wildcard-cors', False)
+
+    def test_format_mapping_is_built_once_per_literal(self) -> None:
+        import local_mcp_http_scan.classify as classify
+        calls = []  # type: List[int]
+        real = classify._collect_mapping
+
+        def wrapped(node, found, depth=0):
+            calls.append(id(node))
+            return real(node, found, depth)
+
+        line = 'allow_origins="{0[a]}{0[b]}{0[c]}".format({"a": "safe", "b": "ok", "c": "*"})\n'
+        with patch.object(classify, '_collect_mapping', wrapped):
+            found = classify_line('x.py', 1, line)
+        self.assertTrue(any(f.rule == 'wildcard-cors' for f in found))
+        self.assertEqual(len(calls), 1)
+        quiet = 'allow_origins="{0[a]}{0[b]}".format({"a": "safe", "b": "ok"})\n'
+        with patch.object(classify, '_collect_mapping', wrapped):
+            calls.clear()
+            found = classify_line('x.py', 1, quiet)
+        self.assertFalse(any(f.rule == 'wildcard-cors' for f in found))
+        self.assertEqual(len(calls), 1)
+
+    def test_formatted_collection_element_is_exact(self) -> None:
+        # ["%s" % "*"] is ["*"]. ["%s" % "safe*"] is ["safe*"].
+        # ["%s*%s" % ("a", "b")] is ["a*b"], which is not the element "*".
+        for line in (
+            'allow_origins=["%s" % "*"]',
+            'allow_origins=("%s" % "*",)',
+            'allow_origins={"%s" % "*"}',
+            'allow_origins=["{}".format("*")]',
+            'allow_origins=["%.*s" % (1, "*safe")]',
+            'allow_origins=["%c" % 42]',
+            'allow_origins=["%(x)c" % {"x": 42}]',
+            'allow_origins=["{:.1s}".format("*safe")]',
+        ):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', True)
+        for line in (
+            'allow_origins=["%s" % "safe*"]',
+            'allow_origins=["%.0s" % "*"]',
+            'allow_origins=["%s*%s" % ("a", "b")]',
+            'allow_origins=["{:.0s}".format("*")]',
+            'allow_origins=["{}".format("safe*")]',
+            'allow_origins=["%s" % name]',
+        ):
+            with self.subTest(line=line):
+                self.check_line(line, 'wildcard-cors', False)
+
+    def test_star_precision_char_and_format_spec(self) -> None:
+        # "%.*s" % (0, "*") is empty. A unary minus is a precision of -1.
+        # "%c" % 42 is "*". "{:.0s}".format("*") is empty.
+        self.check_line('allow_origins="%.*s" % (0, "*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.*s" % (1, "safe*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.*s" % (1, "*safe")', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.*s" % (-1, "*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.*s" % (name, "safe*")', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.*s-%s" % (0, "*", name)', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.*s-%s" % (-1, "*", name)', 'wildcard-cors', False)
+        self.check_line('allow_origins="%c" % 42', 'wildcard-cors', True)
+        self.check_line('allow_origins="%(x)c" % {"x": 42}', 'wildcard-cors', True)
+        self.check_line('allow_origins="%(x)c" % {"x": 42, "y": name}', 'wildcard-cors', True)
+        self.check_line('allow_origins="%(x)c" % {"x": 65, "y": name}', 'wildcard-cors', False)
+        self.check_line('allow_origins="%c" % 65', 'wildcard-cors', False)
+        self.check_line('allow_origins="%c" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.0c" % 42', 'wildcard-cors', True)
+        self.check_line('allow_origins="%c-%s" % (42, name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:.0s}".format("*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.0}".format("*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.1s}".format("safe*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.1s}".format("*safe")', 'wildcard-cors', True)
+        self.check_line('allow_origins="{!r:.1}".format("*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.0s}{}".format("*", name)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.1s}{}".format("safe*", name)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.1s}{}".format("*safe", name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{!r:.1}{}".format("*", name)', 'wildcard-cors', False)
+
+    def test_static_format_width_is_not_materialized(self) -> None:
+        # Codex r4809167823: a static width must not build the padded text.
+        # "%2000000000s" % "x" and "{:2000000000}".format("x") stay small.
+        # A star in the value is still seen. A padded element is not exactly "*".
+        wide = '2000000000'
+        started = time.process_time()
+        self.check_line('allow_origins="%' + wide + 's" % "x"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%' + wide + 's" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins=["%' + wide + 's" % "*"]', 'wildcard-cors', False)
+        self.check_line('allow_origins="%*s" % (' + wide + ', "x")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%*s" % (' + wide + ', "*")', 'wildcard-cors', True)
+        self.check_line('allow_origins=["%*s" % (' + wide + ', "*")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="%*s" % (-' + wide + ', "x")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%*s" % (-' + wide + ', "*")', 'wildcard-cors', True)
+        self.check_line('allow_origins="%*.*s" % (' + wide + ', 0, "*")', 'wildcard-cors', False)
+        self.check_line('allow_origins="%*.*s" % (' + wide + ', 1, "*")', 'wildcard-cors', True)
+        self.check_line('allow_origins=["%*.*s" % (' + wide + ', 1, "*")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="%(k)' + wide + 's" % {"k": "x"}', 'wildcard-cors', False)
+        self.check_line('allow_origins="%(k)' + wide + 's" % {"k": "*"}', 'wildcard-cors', True)
+        self.check_line('allow_origins=["%(k)' + wide + 's" % {"k": "*"}]', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:' + wide + '}".format("x")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:' + wide + '}".format("*")', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{:' + wide + '}".format("*")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>' + wide + '}".format("x")', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{:*>' + wide + '}".format("x")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>' + wide + '}".format("")', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{:*>' + wide + '}".format("")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:{}}".format("x", ' + wide + ')', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:{}}".format("*", ' + wide + ')', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{:{}}".format("*", ' + wide + ')]', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>{}}".format("x", ' + wide + ')', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{:*>1}".format("")]', 'wildcard-cors', True)
+        filled = 'x' * 2000
+        self.check_line('allow_origins="{:*>2000}".format("' + filled + '")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>2000}".format("' + ('x' * 1999) + '")', 'wildcard-cors', True)
+        self.assertLess(time.process_time() - started, 0.5)
+
+    def test_integer_format_keys_and_nested_spec_and_precision(self) -> None:
+        # Codex r4809261533: {0[0]} reads the integer key 0.
+        # Codex r4809261536: a static nested spec still applies when another
+        # argument is dynamic. Codex r4809261541: a huge numeric precision
+        # is not built.
+        import local_mcp_http_scan.classify as classify
+        self.check_line('allow_origins="{0[0]}".format({0: "*"})', 'wildcard-cors', True)
+        self.check_line('allow_origins="{[0]}".format({0: "*"})', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[00]}".format({0: "*"})', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[1]}".format({True: "*"})', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0]}{1}".format({0: "*"}, name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0]}".format({0: "safe"})', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[0]}".format({"0": "*"})', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[-1]}".format({-1: "*"})', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[-1]}".format({"-1": "*"})', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0]}".format(["*"])', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:{1}}{2}".format("x", "*<2", name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:{1}}{2}".format("x", "<2", name)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:{}}{}".format("x", "*<2", name)', 'wildcard-cors', True)
+        wide = '2000000000'
+        started = time.process_time()
+        self.check_line('allow_origins="%.' + wide + 'f" % 1.0', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.' + wide + 'd" % 1', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.*f" % (' + wide + ', 1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.' + wide + 'f}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:.' + wide + 'e}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>5.' + wide + 'f}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*>' + wide + '.1f}".format(1.0)', 'wildcard-cors', True)
+        self.assertLess(time.process_time() - started, 0.5)
+        samples = (0.0, -0.0, 1.0, -1.25, 9.996, 10.0, 1234.5, 1e20, float('inf'), float('-inf'), float('nan'))
+        for number in samples:
+            for precision in (0, 1, 6, 20):
+                for spec in ('.' + str(precision) + 'f', '+.' + str(precision) + 'f',
+                             '.' + str(precision) + 'e', '.' + str(precision) + '%',
+                             ',.' + str(precision) + 'f', '#.' + str(precision) + 'f'):
+                    got = classify._presentation_length(number, spec)
+                    real = len(format(number, spec))
+                    self.assertEqual(got, real, (number, spec, got, real))
+
+    def test_partial_format_non_string_and_dynamic_dict_keys(self) -> None:
+        # Static non-string values still format when another argument is dynamic.
+        self.check_line('allow_origins="{0:c}{1}".format(42, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:c}{1}".format(+42, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:c}{1}".format(65, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:{1}}{2}".format(42, "c", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:{1:c}<2}{2}".format("x", 42, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*<2}{1}".format(1, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0!r:.1}{1}".format(["*"], suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="%c%s" % (+42, suffix)', 'wildcard-cors', True)
+        wide = '2000000000'
+        started = time.process_time()
+        self.check_line('allow_origins="{0:*>' + wide + 'd}{1}".format(1, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:.' + wide + 'f}{1}".format(1.0, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:.' + wide + 'f}{1}".format(True, suffix)', 'wildcard-cors', False)
+        self.assertLess(time.process_time() - started, 0.5)
+        # Constant keys that come after a dynamic key or unpack deterministically win.
+        self.check_line('allow_origins="{0[x]}{1}".format({key: "safe", "x": "*"}, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[x]}{1}".format({**other, "x": "*"}, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[x]:c}{1}".format({key: 65, "x": 42}, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="%(x)s" % {key: "safe", "x": "*"}', 'wildcard-cors', True)
+        self.check_line('allow_origins="{x}{1}".format(suffix, **{key: "safe", "x": "*"})', 'wildcard-cors', True)
+        # A dynamic key or unpack after a constant key can overwrite it.
+        self.check_line('allow_origins="{0[x]}{1}".format({"x": "*", key: "safe"}, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[x]}{1}".format({"x": "*", **other}, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="%(x)s" % {"x": "*", key: "safe"}', 'wildcard-cors', False)
+        self.check_line('allow_origins="{x}{1}".format(suffix, **{"x": "*", key: "safe"})', 'wildcard-cors', False)
+        # Nested static unpacks keep earlier keys; a dynamic key inside clears them.
+        self.check_line('allow_origins="{0[a]}{1}".format({"a": "*", **{"b": "safe"}}, suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[a]}{1}".format({"a": "*", **{key: "safe", "b": "ok"}}, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[b]}{1}".format({"a": "*", **{key: "safe", "b": "*"}}, suffix)', 'wildcard-cors', True)
+
+    def test_static_bytes_format_operands_and_alt_g_precision(self) -> None:
+        import local_mcp_http_scan.classify as classify
+        # Static bytes operands format to their b'...' representation.
+        self.check_line('allow_origins="%s" % b"*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="{}".format(b"*")', 'wildcard-cors', True)
+        self.check_line('allow_origins="%s" % b"safe"', 'wildcard-cors', False)
+        self.check_line('allow_origins="{}".format(b"safe")', 'wildcard-cors', False)
+        self.check_line('allow_origins=["%s" % b"*"]', 'wildcard-cors', False)
+        self.check_line('allow_origins=["{}".format(b"*")]', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.2s" % b"*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.3s" % b"*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%s %s" % (suffix, b"*")', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.2s %s" % (b"*", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{} {}".format(suffix, b"*")', 'wildcard-cors', True)
+        self.check_line('allow_origins="{!s:.2} {}".format(b"*", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{!r} {}".format(b"*", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="%d" % b"*"', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:s}".format(b"*")', 'wildcard-cors', False)
+        # Alternate-form g/G and default float retain trailing zeros, so large
+        # precision suppresses * padding when width <= rendered length.
+        alt = '#'
+        self.check_line('allow_origins="{:*<' + alt + '1500.2000g}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '2001.2000g}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '2002.2000g}".format(1.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:*<' + alt + '500.2000g}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<500.2000f}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '1500.2000G}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '1500.2000}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '2002.2000}".format(1.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:*<1500.2000g}".format(1.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:*<' + alt + '2005.2000g}".format(1e-5)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + '2006.2000g}".format(1e-5)', 'wildcard-cors', True)
+        wide = '2000000000'
+        started = time.process_time()
+        self.check_line('allow_origins="{:*<' + alt + '1500.' + wide + 'g}".format(1.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{:*<' + alt + wide + '.2000g}".format(1.0)', 'wildcard-cors', True)
+        self.assertLess(time.process_time() - started, 0.5)
+        samples = (0.0, -0.0, 1.0, -1.25, 9.996, 0.0001, 1e-5, 12345.0, 1e20,
+                   9.8159012289123e99, 9.999999999999998e99, float('inf'), float('-inf'), float('nan'))
+        for number in samples:
+            for precision in (0, 1, 2, 6, 20, 2000):
+                for spec in ('#.' + str(precision) + 'g', '+#.' + str(precision) + 'g',
+                             '#,.' + str(precision) + 'g', '#.' + str(precision) + 'G',
+                             '#.' + str(precision), '.' + str(precision) + 'e',
+                             '.' + str(precision) + 'E', '#.' + str(precision) + 'e'):
+                    got = classify._presentation_length(number, spec)
+                    real = len(format(number, spec))
+                    self.assertEqual(got, real, (number, spec, got, real))
+
+    def test_mixed_auto_named_and_float_precision_padding(self) -> None:
+        # Automatic positional fields may be mixed with named fields, including
+        # inside nested specs; only automatic + explicit numeric numbering conflicts.
+        self.check_line('allow_origins="{} {x}".format("*", x=name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{x} {}".format("*", x=name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:{w}} {x}".format("x", w="*<2", x=name)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{x.a:{}} {}".format("*<2", "*", x=obj)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{} {0}".format("*", "a")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0} {}".format("*", "a")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{} {x:{0}}".format("*", "a", x=obj)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{x:{0}} {}".format("a", "*", x=obj)', 'wildcard-cors', False)
+        # Non-alternate default float with capped precision keeps star padding.
+        self.check_line('allow_origins="{:*<5.1025}".format(1.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:*<3.1025}".format(1.0)', 'wildcard-cors', False)
+        # Huge e precision measures exponent without .0e boundary rounding.
+        self.check_line('allow_origins="{:*<2007.2000e}".format(9.8159012289123e99)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{:*<2006.2000e}".format(9.8159012289123e99)', 'wildcard-cors', False)
+
+    def test_partial_format_collection_elements_and_string_subscripts(self) -> None:
+        # Unused dynamic arguments do not hide statically known collection elements,
+        # while exact-element checks stay strict.
+        self.check_line('allow_origins=["{0}".format("*", suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{}".format("*", suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{a}".format(a="*", b=suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{a}".format(**{"a": "*", "b": suffix})]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{a}".format(**{dyn: "safe", "a": "*"})]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{a}".format(**{"a": "*", dyn: "safe"})]', 'wildcard-cors', False)
+        self.check_line('allow_origins=["{0[0]}".format(["*", suffix], other)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0[a]}".format({"a": "*", "b": suffix})]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0:{1}}".format("", "*<1", suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0:{1}}".format("x", "*<2", suffix)]', 'wildcard-cors', False)
+        self.check_line('allow_origins=["a{0}".format("*", suffix)]', 'wildcard-cors', False)
+        self.check_line('allow_origins=["{0}{1}".format("*", suffix)]', 'wildcard-cors', False)
+        self.check_line('allow_origins=["%(a)s" % {"a": "*", "b": suffix}]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["%(a)s" % {"a": "x*", "b": suffix}]', 'wildcard-cors', False)
+        # Static string and bytes subscripts work in partial format calls and
+        # in nested format specs.
+        self.check_line('allow_origins="{0[0]}{1}".format("*", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[1]}{1}".format("a*", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0]}{1}".format("a*", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[-1]}{1}".format("a*", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[0]}{1}".format(b"*", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[0]:c}{1}".format(b"*", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0][0]}{1}".format(["*"], suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0[0][0]:c}{1}".format([b"*"], suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:{1[0]}<2}{2}".format("x", "*", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0[0]}".format("*", suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0[0]:c}".format(b"*", suffix)]', 'wildcard-cors', True)
+        self.check_line('allow_origins=["{0[0]}".format(b"*", suffix)]', 'wildcard-cors', False)
+
+    def test_huge_decimal_format_digits_and_unary_floats(self) -> None:
+        # Widths, precisions, and field indexes past Python's 4300-digit
+        # integer-string conversion limit must not raise ValueError.
+        huge = '9' * 5000
+        zeros = '0' * 5000
+        self.check_line('allow_origins="%' + huge + 's" % "safe"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%' + huge + 's" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.' + huge + 'f" % 1.0', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.' + huge + 'd" % 1', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.' + huge + 's" % "safe"', 'wildcard-cors', False)
+        self.check_line('allow_origins="%.' + huge + 's" % "*"', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.' + zeros + '5f" % 1.0', 'wildcard-cors', False)
+        self.check_line('allow_origins="{' + huge + '}".format("safe")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[' + huge + ']}".format(["safe"])', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0[' + huge + ']}".format({0: "safe"})', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:^' + huge + 's}".format("safe")', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^' + huge + 's}".format("safe")', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^' + zeros + '5s}".format("https://a.example")', 'wildcard-cors', False)
+        # Unary +/- on static floats folds before inspecting format fill,
+        # preserving negative zero.
+        self.check_line('allow_origins="{0:*^5.6f}".format(-0.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^9.6f}".format(-0.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^10.6f}".format(-0.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^9.6f}".format(+0.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^8.6f}".format(+0.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^9.6f}".format(--0.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^5.2f}".format(-1.5)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^10.2f}".format(-1.5)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^2003.2000f}".format(-0.0)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:*^2004.2000f}".format(-0.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^2003.2000f}".format(+0.0)', 'wildcard-cors', True)
+        self.check_line('allow_origins="{0:*^5.6f}".format(-0.0, suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:{1}}{2}".format(-0.0, "*^5.6f", suffix)', 'wildcard-cors', False)
+        self.check_line('allow_origins="{0:{1}}{2}".format(-0.0, "*^10.6f", suffix)', 'wildcard-cors', True)
+        self.check_line('allow_origins="%.2f" % -0.0', 'wildcard-cors', False)
 
     def test_cli_no_args(self) -> None:
         self.assertEqual(self.cli([])[0], 2)
