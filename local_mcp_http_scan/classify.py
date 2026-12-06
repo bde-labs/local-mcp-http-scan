@@ -90,7 +90,7 @@ def _close_paren(code: str, open_paren: int) -> Optional[int]:
     return None
 
 
-def guard_declaration(code: str, match) -> bool:
+def guard_declaration(code: str, match, types: Optional['TypeContexts'] = None) -> bool:
     """True when a hostHeaderValidation( or createMcpExpressApp( match declares
     the name (function, method, or member signature) instead of calling it.
 
@@ -110,7 +110,7 @@ def guard_declaration(code: str, match) -> bool:
     # A method or member declaration without "function" is valid only in a
     # class body, object literal, interface or type literal. In a block or at
     # the top level, "name() {" is a call followed by a block statement.
-    if not member_context(code, start):
+    if not member_context(code, start, types=types):
         return False
     # A member declaration starts a member: nothing before it on the scanned
     # text but modifiers, after "{", "}", ";", "," or a line start (a
@@ -133,21 +133,23 @@ def guard_declaration(code: str, match) -> bool:
     return after[:1] in ('{', ':')
 
 
-# Words that end the text before a "{" that opens a statement block.
-BLOCK_KEYWORDS = frozenset(('else', 'try', 'finally', 'do'))
+# Words that end the text before a "{" that opens a statement block. A
+# class static block is "static {"; a member named static is "static(" or
+# "static =", never a word directly before "{".
+BLOCK_KEYWORDS = frozenset(('else', 'try', 'finally', 'do', 'static'))
+_SPACE = ' \t\r\n\u2028\u2029'
 
 
-def member_context(code: str, index: int) -> bool:
-    """True when code[index] sits directly inside a class body, object
-    literal, interface or type literal (the only places where a method or
-    member is declared without the "function" keyword).
+def _space_back(code: str, position: int) -> int:
+    """Index of the last non-space character at or before position, or -1."""
+    while position >= 0 and code[position] in _SPACE:
+        position -= 1
+    return position
 
-    code has comments and string literals masked. The innermost unclosed "{"
-    before index decides: one after ")", "=>", "{", "}", ";", a block keyword
-    or the start of the text opens a block statement; any other "{" (after
-    "=", "(", ",", ":", "[", "return", a class or interface name or a type
-    argument list) opens a member context.
-    """
+
+def _enclosing_brace(code: str, index: int) -> Optional[int]:
+    """Index of the innermost unclosed "{" before index, or None at the top
+    level or inside call arguments or an array."""
     depth = 0
     for position in range(index - 1, -1, -1):
         char = code[position]
@@ -155,18 +157,79 @@ def member_context(code: str, index: int) -> bool:
             depth += 1
         elif char in '([':
             if depth == 0:
-                return False  # Inside call arguments or an array, not a body.
+                return None
             depth -= 1
         elif char == '{':
-            if depth:
-                depth -= 1
-                continue
-            prefix = code[:position].rstrip()
-            if not prefix or prefix[-1] in ')};{' or prefix.endswith('=>'):
-                return False
-            word = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', prefix)
-            return not (word and word.group(1) in BLOCK_KEYWORDS)
-    return False
+            if depth == 0:
+                return position
+            depth -= 1
+    return None
+
+
+def _label_start(code: str, colon: int) -> Optional[int]:
+    """Start of the name in "name:" at colon when it may be a statement
+    label: the name starts a statement (nothing, ";", "{", "}", ")" or
+    another label comes before it, or a line break after a complete
+    expression). Otherwise None: an object key after ",", a ternary
+    branch after "?", or a typed declaration such as "let x:"."""
+    end = _space_back(code, colon - 1)
+    start = end
+    while start >= 0 and (code[start].isalnum() or code[start] in '_$'):
+        start -= 1
+    start += 1
+    if start > end or code[start].isdigit():
+        return None
+    prev = _space_back(code, start - 1)
+    if prev < 0 or code[prev] in ';{}):':
+        return start
+    word = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', code[max(0, prev - 63):prev + 1])
+    if word and word.group(1) in ('else', 'do'):
+        before_word = max(0, prev - 63) + word.start() - 1
+        if before_word < 0 or code[before_word] != '.':
+            return start
+    if (code[prev].isalnum() or code[prev] in '_$]\'"`') and \
+            any(char in _JS_LINE_BREAKS for char in code[prev + 1:start]):
+        return start
+    return None
+
+
+def member_context(code: str, index: int, types: Optional['TypeContexts'] = None) -> bool:
+    """True when code[index] sits directly inside a class body, object
+    literal, interface or type literal (the only places where a method or
+    member is declared without the "function" keyword).
+
+    code has comments and string literals masked. The innermost unclosed "{"
+    before index decides: one after ")", "{", "}", ";", a block keyword
+    (including "static" of a class static block) or the start of the text
+    opens a block statement; one after "=>" opens a member context when it
+    is a TypeScript function return type literal and a block statement
+    otherwise; any other "{" (after "=", "(", ",", ":", "[", "return", a
+    class or interface name or a type argument list) opens a member context.
+    A "{" after "name:" is a labeled block when that name is a statement
+    label, which holds when the name itself is not in a member context;
+    there it is an object key or a typed member. Label chains are followed
+    in a loop, so deep nesting does not recurse.
+    """
+    while True:
+        brace = _enclosing_brace(code, index)
+        if brace is None:
+            return False
+        end = _space_back(code, brace - 1)
+        if end < 0 or code[end] in ')};{':
+            return False
+        if code[end - 1:end + 1] == '=>':
+            if types is None:
+                types = TypeContexts(code)
+            return types.type_brace(brace)
+        word = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\Z', code[max(0, end - 63):end + 1])
+        if word and word.group(1) in BLOCK_KEYWORDS:
+            return False
+        if code[end] != ':' or code[end - 1:end] == ':':
+            return True
+        label = _label_start(code, end)
+        if label is None:
+            return True
+        index = label
 
 
 # Placeholders that stand for a skipped bracket group in a compressed head.
@@ -297,21 +360,101 @@ class TypeContexts:
 
     def _type_brace(self, brace: int) -> bool:
         base, before = self.window(brace)
-        last = before[-1:]
-        if last == ':' and not before.endswith('::'):
-            return self._annotation_colon(base + len(before) - 1)
-        if last == '<' or (last in '|&' and before[-2:-1] != last):
-            return True  # Partial<{...}>, A & {...}, | {...}
-        word = _WORD_END.search(before)
-        if word and word.group(1) in _TYPE_WORDS and before[word.start() - 1:word.start()] != '.':
-            return True
-        if last == ',' and self._in_type_arguments(base + len(before) - 1):
-            return True  # Map<string, {...}>
-        _, text = self.head(brace, ';')
-        if _INTERFACE_HEAD.search(text):
-            return True
-        alias = _TYPE_ALIAS_HEAD.search(text)
-        return bool(alias) and not _alias_ended(alias.group('body'))
+        if before.endswith('=>'):
+            return self._arrow_type_brace(base + len(before) - 2)
+        return self._type_position(brace)
+
+    def _type_position(self, pos: int, allow_arrow_return: bool = True) -> bool:
+        """True when a type expression starting at pos sits in a TypeScript
+        type-only position, climbing iteratively out of enclosing tuple
+        brackets "[" and parenthesized type groups "("."""
+        while True:
+            base, before = self.window(pos)
+            last = before[-1:]
+            if last == ':' and not before.endswith('::'):
+                if self._annotation_colon(base + len(before) - 1, allow_arrow_return=allow_arrow_return):
+                    return True
+            if last == '<' or (last in '|&' and before[-2:-1] != last):
+                return True  # Partial<{...}>, A & {...}, | {...}
+            word = _WORD_END.search(before)
+            if word and word.group(1) in _TYPE_WORDS and before[word.start() - 1:word.start()] != '.':
+                return True
+            if last == ',' and self._in_type_arguments(base + len(before) - 1):
+                return True  # Map<string, {...}>
+            stop, text = self.head(pos, ';')
+            if _INTERFACE_HEAD.search(text):
+                return True
+            alias = _TYPE_ALIAS_HEAD.search(text)
+            if alias and not _alias_ended(alias.group('body') + 'x'):
+                return True
+            if stop >= 0 and self.code[stop] == '{':
+                return self.type_brace(stop)
+            if stop >= 0 and self.code[stop] in '[(':
+                pos = stop
+                allow_arrow_return = True
+                continue
+            return False
+
+    def _open_angle(self, close_angle: int) -> Optional[int]:
+        """Index of the matching "<" for ">" at close_angle, or None."""
+        code = self.code
+        depth = 0
+        steps = 0
+        position = close_angle
+        while position >= 0 and steps < HEAD_LIMIT:
+            steps += 1
+            char = code[position]
+            if char in ')]}' and position in self.open_of:
+                position = self.open_of[position] - 1
+                continue
+            if char in '([{;':
+                return None
+            if char == '>' and (position == 0 or code[position - 1] != '='):
+                depth += 1
+            elif char == '<':
+                depth -= 1
+                if depth == 0:
+                    return position
+            position -= 1
+        return None
+
+    def _arrow_type_brace(self, arrow: int) -> bool:
+        """True when "{" after "=>" at arrow is a TypeScript function return
+        type literal rather than a runtime arrow-function block body."""
+        pos = arrow
+        unwrapped_paren = False
+        while True:
+            base, before = self.window(pos)
+            if not before.endswith(')'):
+                return False
+            close_paren = base + len(before) - 1
+            open_paren = self.open_of.get(close_paren)
+            if open_paren is None:
+                return False
+            pos = open_paren
+            base, before = self.window(pos)
+            if before.endswith('>') and not before.endswith('=>'):
+                angle = self._open_angle(base + len(before) - 1)
+                if angle is not None:
+                    pos = angle
+                    base, before = self.window(pos)
+            word = _WORD_END.search(before)
+            if word and word.group(1) == 'new' and before[word.start() - 1:word.start()] != '.':
+                pos = base + word.start()
+                base, before = self.window(pos)
+                word = _WORD_END.search(before)
+                if word and word.group(1) == 'abstract' and before[word.start() - 1:word.start()] != '.':
+                    pos = base + word.start()
+                    base, before = self.window(pos)
+            while before.endswith('('):
+                pos = base + len(before) - 1
+                unwrapped_paren = True
+                base, before = self.window(pos)
+            if before.endswith('=>'):
+                pos = base + len(before) - 2
+                continue
+            break
+        return self._type_position(pos, allow_arrow_return=unwrapped_paren)
 
     def _in_type_arguments(self, comma: int) -> bool:
         """True when comma separates type arguments: an unclosed < after a
@@ -328,13 +471,14 @@ class TypeContexts:
                 depth -= 1
         return False
 
-    def _annotation_colon(self, colon: int) -> bool:
+    def _annotation_colon(self, colon: int, allow_arrow_return: bool = True) -> bool:
         """True when the ":" at colon starts a type annotation, not an object
         property value, a conditional branch, a label or a case."""
         code = self.code
         base, before = self.window(colon)
         if before.endswith(')') and base + len(before) - 1 in self.open_of:
-            return self._return_type(self.open_of[base + len(before) - 1], colon)
+            return self._return_type(self.open_of[base + len(before) - 1], colon,
+                                     allow_arrow_return=allow_arrow_return)
         stop, text = self.head(colon, ',;')
         # The head stops at the bracket that holds it, or else (at "," or
         # ";", a statement break or the step limit) that bracket is looked up.
@@ -354,11 +498,11 @@ class TypeContexts:
         if _CLASS_HEAD.search(owner):
             line = re.split(r'[\r\n\u2028\u2029]', text)[-1]
             return bool(_CLASS_FIELD.match(line))
-        if member_context(code, outer + 1):
+        if member_context(code, outer + 1, types=self):
             return False  # An object literal: key: {...} is a value.
         return bool(_DECLARATOR.search(text))
 
-    def _return_type(self, open_paren: int, colon: int) -> bool:
+    def _return_type(self, open_paren: int, colon: int, allow_arrow_return: bool = True) -> bool:
         """True when the ":" after the parameter list at open_paren starts a
         return type: of a function, a method or an arrow function."""
         code = self.code
@@ -377,12 +521,14 @@ class TypeContexts:
             name = _WORD_END.search(prior)
             if name and name.group(1) == 'function':
                 return True
-            if member_context(code, base + word.start()):
+            if member_context(code, base + word.start(), types=self):
                 while name and name.group(1) in MEMBER_MODIFIERS:
                     prior = prior[:name.start()].rstrip()
                     name = _WORD_END.search(prior)
                 if not prior or prior[-1] in '{};,' or '\n' in before[len(prior):word.start()]:
                     return True
+        if not allow_arrow_return:
+            return False
         # An arrow function: (a): {...} => body.
         brace = colon + 1
         while brace < len(code) and code[brace] in ' \t\r\n':
@@ -406,21 +552,22 @@ def guard_matches(code: str, literal_ends: Iterable[int] = ()):
     the offsets of string literal closing quotes."""
     types = None  # type: Optional[TypeContexts]
     for match in js_identifier_matches(GUARD, code):
-        if guard_declaration(code, match):
+        if types is None:
+            types = TypeContexts(code, literal_ends)
+        if guard_declaration(code, match, types=types):
             continue
         if match.group(0).startswith(GUARD_KEY):
             if not _balanced_guard_parens(match.group(0)):
                 continue
-            if types is None:
-                types = TypeContexts(code, literal_ends)
             if types.in_type(match.start()):
                 continue
-            if not guard_key_is_runtime_property(code, match.start()):
+            if not guard_key_is_runtime_property(code, match.start(), types=types):
                 continue
         yield match
 
 
-def guard_key_is_runtime_property(code: str, index: int) -> bool:
+def guard_key_is_runtime_property(code: str, index: int,
+                                  types: Optional[TypeContexts] = None) -> bool:
     """True when the guard key at index is a property of a runtime object.
 
     A JavaScript label, or a semicolonless conditional such as
@@ -436,7 +583,7 @@ def guard_key_is_runtime_property(code: str, index: int) -> bool:
     if code[pos] == '(':
         return True
     if code[pos] in '{,':
-        return member_context(code, index)
+        return member_context(code, index, types=types)
     return False
 
 
@@ -1493,10 +1640,10 @@ def static_string(node: ast.AST) -> Optional[str]:
                 else:
                     folded = left + right
             else:
-                text, count = values.pop(), _repeat_count(current)[1].value
+                text, count = values.pop(), _repeat_count(current)[1]
                 if text is None:
                     folded = None
-                elif count == 0:
+                elif count <= 0:
                     folded = ''
                 elif text is _OVER_LIMIT:
                     folded = _OVER_LIMIT
@@ -1533,23 +1680,44 @@ def _alias_ended(body: str) -> bool:
     return False
 
 
-def _repeat_count(node: ast.AST) -> Optional[Tuple[ast.AST, ast.Constant]]:
-    """(text operand, count) for a * whose one side is an int constant from 0
-    to 64 or a bool ("*" * 2, 2 * "*", "*" * True), or None. Python counts
-    True as 1 and False as 0. The right side is tried first."""
+def _literal_count(node: ast.AST) -> Optional[int]:
+    """The value of an int or bool literal used as a repeat count, with any
+    unary plus or minus signs applied (0, +0, -1, -+0, +False), or None.
+    Python counts True as 1 and False as 0. A long chain of signs is not
+    static."""
+    sign = 1
+    seen = 0
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        seen += 1
+        if seen > 8:
+            return None
+        if isinstance(node.op, ast.USub):
+            sign = -sign
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) in (int, bool):
+        return sign * int(node.value)
+    return None
+
+
+def _repeat_count(node: ast.AST) -> Optional[Tuple[ast.AST, int]]:
+    """(text operand, count) for a * whose one side is a literal int or bool
+    count of at most 64 ("*" * 2, 2 * "*", "*" * True, "*" * +0), or None.
+    A count of zero or less gives the empty string. The right side is tried
+    first."""
     if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
         return None
     for text, count in ((node.left, node.right), (node.right, node.left)):
-        if isinstance(count, ast.Constant) and type(count.value) in (int, bool) and 0 <= count.value <= 64:
-            return text, count
+        value = _literal_count(count)
+        if value is not None and value <= 64:
+            return text, value
     return None
 
 
 def _non_positive_count(node: ast.AST) -> bool:
-    """True when node is a literal repeat count of zero or less (0, False, -1)."""
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        return (isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, bool))
-    return isinstance(node, ast.Constant) and type(node.value) in (int, bool) and node.value <= 0
+    """True when node is a literal repeat count of zero or less (0, +0,
+    False, -1)."""
+    value = _literal_count(node)
+    return value is not None and value <= 0
 
 
 def _static_int(node: ast.AST) -> Optional[int]:
@@ -1681,7 +1849,7 @@ def wildcard_origin_value(value: ast.AST) -> bool:
             pending.extend(((node.left, element), (node.right, element)))
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             # ["*"] * 2 repeats the elements; a scalar "*" * 2 repeats the
-            # text, which still contains "*". A count of zero or less ("*" * 0, ["*"] * 0, False * ["*"]) gives
+            # text, which still contains "*". A count of zero or less ("*" * 0, ["*"] * +0, False * ["*"]) gives
             # an empty value, which holds no wildcard.
             if any(_non_positive_count(side) for side in (node.left, node.right)):
                 continue
