@@ -761,7 +761,7 @@ def regex_literal_end(text: str, index: int) -> Optional[int]:
 
 # A top-level origin key: bare, quoted, or a computed string-literal key
 # such as ["origin"] or [`origin`], which names the same property.
-CORS_ORIGIN_KEY = r'''(?:origin|"origin"|'origin'|\[[ \t]*(?:"origin"|'origin'|`origin`)[ \t]*\])'''
+CORS_ORIGIN_KEY = r'''(?:origin|"origin"|'origin'|\[[ \t\r\n\u2028\u2029]*(?:"origin"|'origin'|`origin`)[ \t\r\n\u2028\u2029]*\])'''
 class ParenValueKey:
     """Matches a top-level origin key whose value is a given literal, also when
     the literal is wrapped in transparent parentheses (origin: ("*")).
@@ -773,12 +773,31 @@ class ParenValueKey:
     access (origin: ("*").slice(1)), an operator (origin: (true) && allowList)
     or a conditional (origin: true ? allowList : false) is not the literal."""
 
-    PREFIX = re.compile(CORS_ORIGIN_KEY + r'[ \t]*:[ \t]*')
+    PREFIX = re.compile(CORS_ORIGIN_KEY + r'[ \t\r\n\u2028\u2029]*:[ \t\r\n\u2028\u2029]*')
     # A bare key with identifier escapes, such as or\u0069gin, that JavaScript
     # reads as origin.
-    ESCAPED_PREFIX = re.compile(r'(?P<ident>' + ESCAPED_IDENT + r')[ \t]*:[ \t]*')
-    SPACE = re.compile(r'[ \t]*')
+    ESCAPED_PREFIX = re.compile(r'(?P<ident>' + ESCAPED_IDENT + r')[ \t\r\n\u2028\u2029]*:[ \t\r\n\u2028\u2029]*')
     TRAIL = re.compile('[ \t\r\n\u2028\u2029]*')
+
+    # Comments do not change the value. The raw-text path (used when an
+    # ambiguous slash stops comment masking) still holds them, so
+    # origin: "*" /* any */ and origin: true // all count too. A block
+    # comment that does not close runs to the end of the text.
+
+    @staticmethod
+    def skip_trivia(text: str, index: int) -> int:
+        """Index after the spaces, line breaks and comments at text[index:]."""
+        while True:
+            index = ParenValueKey.TRAIL.match(text, index).end()
+            if text.startswith('/*', index):
+                close = text.find('*/', index + 2)
+                index = len(text) if close < 0 else close + 2
+            elif text.startswith('//', index):
+                index += 2
+                while index < len(text) and text[index] not in _JS_LINE_BREAKS:
+                    index += 1
+            else:
+                return index
 
     # TypeScript suffixes that the compiler erases ("*" as const,
     # true satisfies boolean, a non-null true!) leave the literal at runtime,
@@ -793,10 +812,15 @@ class ParenValueKey:
     def skip_erased(text: str, index: int) -> Optional[int]:
         """Index after the erased TypeScript suffixes at text[index:], or None
         when a type cannot be read up to the end of the property."""
-        rest = _skip_ts_assertions(text[index:], end_brace=True)
-        if rest is None:
-            return None
-        return len(text) - len(rest)
+        index = ParenValueKey.skip_trivia(text, index)
+        while True:
+            rest = _skip_ts_assertions(text[index:], end_brace=True)
+            if rest is None:
+                return None
+            after = ParenValueKey.skip_trivia(text, len(text) - len(rest))
+            if after == index:
+                return index
+            index = after
 
     def match(self, text: str, pos: int = 0) -> bool:
         prefix = self.PREFIX.match(text, pos)
@@ -804,11 +828,11 @@ class ParenValueKey:
             prefix = self.ESCAPED_PREFIX.match(text, pos)
             if not prefix or decoded_identifier(prefix.group('ident')) != 'origin':
                 return False
-        index = prefix.end()
+        index = self.skip_trivia(text, prefix.end())
         wrappers = 0
         while index < len(text) and text[index] == '(':
             wrappers += 1
-            index = self.SPACE.match(text, index + 1).end()
+            index = self.skip_trivia(text, index + 1)
         value = self.value.match(text, index)
         if not value:
             return False
@@ -816,16 +840,16 @@ class ParenValueKey:
         for _ in range(wrappers):
             if skipped is None:
                 return False
-            index = self.SPACE.match(text, skipped).end()
+            index = skipped
             if index >= len(text) or text[index] != ')':
                 return False
             skipped = self.skip_erased(text, index + 1)
         if skipped is None:
             return False
+        # skip_erased already passed line breaks and comments before the
+        # comma or brace (or before the end of a call cut at the end of the
+        # text).
         index = skipped
-        # Line breaks may sit before the comma or brace (or before the end of
-        # a call that is cut at the end of the text).
-        index = self.TRAIL.match(text, index).end()
         return index >= len(text) or text[index] in ',}'
 
 
@@ -1117,16 +1141,21 @@ def multiline_cors_wildcard(scan_text: str, js: bool) -> List[int]:
         # A cut call gets no closing parenthesis: its text simply ends, as an
         # unbalanced call on one line does.
         closer = ')' if closes[index] is not None else ''
-        joined = 'cors(' + re.sub(r'[\r\n\u2028\u2029]', ' ', argument) + closer
+        # Keep line breaks intact for cors_option so a // line comment on the
+        # raw-text path ends at its original line break instead of swallowing a
+        # continuation (such as && allowList, .slice(1), or ? a : b) on the
+        # next line.
+        raw_joined = 'cors(' + argument + closer
+        flat = re.sub(r'[\r\n\u2028\u2029]', ' ', argument)
+        joined = 'cors(' + flat + closer
         # Only a call that closes is known to be empty; a cut call has more
         # arguments after the cut.
         # cors(undefined), cors(null), cors(void 0) and cors({}) merge the
         # defaults too, also inside transparent parentheses and when a
         # formatter puts the argument on its own line. An erased suffix on
         # an empty object, such as `{} as CorsOptions` or `{}!`, counts too.
-        flat = re.sub(r'[\r\n\u2028\u2029]', ' ', argument)
         empty = closes[index] is not None and cors_nullish_argument(flat, js)
-        if empty or cors_option(joined, js, CORS_ORIGIN_STAR_KEY) or cors_option(joined, js, CORS_ORIGIN_TRUE_KEY) or cors_options_without_origin(joined, js):
+        if empty or cors_option(raw_joined, js, CORS_ORIGIN_STAR_KEY) or cors_option(raw_joined, js, CORS_ORIGIN_TRUE_KEY) or cors_options_without_origin(joined, js):
             found[index] = True
     return [call.start() for index, call in enumerate(calls) if found[index]]
 

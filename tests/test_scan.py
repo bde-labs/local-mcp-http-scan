@@ -421,6 +421,30 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.check_line(line, 'wildcard-cors', False)
 
+    def test_codex_comment_after_cors_origin_literal_on_raw_text(self) -> None:
+        # An ambiguous slash makes classify_file() scan raw text, so a comment
+        # after the origin literal is still there. A comment does not change
+        # the value, so the wildcard is reported, while a line comment still
+        # ends at its line break so a continuation on the next line counts.
+        for source in ('const r = a / b; app.use(cors({origin: "*" /* any */}));\n',
+                       'const r = a / b; app.use(cors({origin: true // all\n}));\n',
+                       'const re = /x/; app.use(cors({origin: true /* all */, credentials: true}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* any */}));\n',
+                       'const r = a / b; app.use(cors({origin: /* any */ ("*" /* x */) /* y */}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*", // any\n  credentials: true,\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: true // all\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" // any\n  as const\n}));\n'):
+            with self.subTest(source=source):
+                self.assertTrue(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', source)))
+        for source in ('const r = a / b; app.use(cors({origin: "*" /* any */ && allowList}));\n',
+                       'const r = a / b; app.use(cors({origin: true /* all */ ? allowList : false}));\n',
+                       'const r = a / b; app.use(cors({origin: ("*" /* x */).slice(1)}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" // comment\n  && allowList\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: true // comment\n  ? allowList : false\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: ("*") // comment\n  .slice(1)\n}));\n'):
+            with self.subTest(source=source):
+                self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', source)))
+
     def test_codex_complete_typescript_assertion_type_after_cors_origin(self) -> None:
         # Codex r4798689862: the whole asserted type is erased, not only a
         # plain, dotted or array name.
