@@ -759,9 +759,22 @@ def regex_literal_end(text: str, index: int) -> Optional[int]:
     return None
 
 
+def _skip_js_comment(text: str, index: int) -> Optional[int]:
+    """Index after a JavaScript /* ... */ or // ... comment at text[index:], or None."""
+    if text.startswith('/*', index):
+        close = text.find('*/', index + 2)
+        return len(text) if close < 0 else close + 2
+    if text.startswith('//', index):
+        index += 2
+        while index < len(text) and text[index] not in _JS_LINE_BREAKS:
+            index += 1
+        return index
+    return None
+
+
 # A top-level origin key: bare, quoted, or a computed string-literal key
 # such as ["origin"] or [`origin`], which names the same property.
-CORS_ORIGIN_KEY = r'''(?:origin|"origin"|'origin'|\[[ \t]*(?:"origin"|'origin'|`origin`)[ \t]*\])'''
+CORS_ORIGIN_KEY = r'''(?:origin|"origin"|'origin'|\[[ \t\r\n\u2028\u2029]*(?:"origin"|'origin'|`origin`)[ \t\r\n\u2028\u2029]*\])'''
 class ParenValueKey:
     """Matches a top-level origin key whose value is a given literal, also when
     the literal is wrapped in transparent parentheses (origin: ("*")).
@@ -773,12 +786,31 @@ class ParenValueKey:
     access (origin: ("*").slice(1)), an operator (origin: (true) && allowList)
     or a conditional (origin: true ? allowList : false) is not the literal."""
 
-    PREFIX = re.compile(CORS_ORIGIN_KEY + r'[ \t]*:[ \t]*')
+    PREFIX = re.compile(CORS_ORIGIN_KEY + r'[ \t\r\n\u2028\u2029]*:[ \t\r\n\u2028\u2029]*')
     # A bare key with identifier escapes, such as or\u0069gin, that JavaScript
     # reads as origin.
-    ESCAPED_PREFIX = re.compile(r'(?P<ident>' + ESCAPED_IDENT + r')[ \t]*:[ \t]*')
-    SPACE = re.compile(r'[ \t]*')
+    ESCAPED_PREFIX = re.compile(r'(?P<ident>' + ESCAPED_IDENT + r')[ \t\r\n\u2028\u2029]*:[ \t\r\n\u2028\u2029]*')
     TRAIL = re.compile('[ \t\r\n\u2028\u2029]*')
+
+    # Comments do not change the value. The raw-text path (used when an
+    # ambiguous slash stops comment masking) still holds them, so
+    # origin: "*" /* any */ and origin: true // all count too. A block
+    # comment that does not close runs to the end of the text.
+
+    @staticmethod
+    def skip_trivia(text: str, index: int) -> int:
+        """Index after the spaces, line breaks and comments at text[index:]."""
+        while True:
+            index = ParenValueKey.TRAIL.match(text, index).end()
+            if text.startswith('/*', index):
+                close = text.find('*/', index + 2)
+                index = len(text) if close < 0 else close + 2
+            elif text.startswith('//', index):
+                index += 2
+                while index < len(text) and text[index] not in _JS_LINE_BREAKS:
+                    index += 1
+            else:
+                return index
 
     # TypeScript suffixes that the compiler erases ("*" as const,
     # true satisfies boolean, a non-null true!) leave the literal at runtime,
@@ -793,10 +825,15 @@ class ParenValueKey:
     def skip_erased(text: str, index: int) -> Optional[int]:
         """Index after the erased TypeScript suffixes at text[index:], or None
         when a type cannot be read up to the end of the property."""
-        rest = _skip_ts_assertions(text[index:], end_brace=True)
-        if rest is None:
-            return None
-        return len(text) - len(rest)
+        index = ParenValueKey.skip_trivia(text, index)
+        while True:
+            rest = _skip_ts_assertions(text[index:], end_brace=True)
+            if rest is None:
+                return None
+            after = ParenValueKey.skip_trivia(text, len(text) - len(rest))
+            if after == index:
+                return index
+            index = after
 
     def match(self, text: str, pos: int = 0) -> bool:
         prefix = self.PREFIX.match(text, pos)
@@ -804,11 +841,11 @@ class ParenValueKey:
             prefix = self.ESCAPED_PREFIX.match(text, pos)
             if not prefix or decoded_identifier(prefix.group('ident')) != 'origin':
                 return False
-        index = prefix.end()
+        index = self.skip_trivia(text, prefix.end())
         wrappers = 0
         while index < len(text) and text[index] == '(':
             wrappers += 1
-            index = self.SPACE.match(text, index + 1).end()
+            index = self.skip_trivia(text, index + 1)
         value = self.value.match(text, index)
         if not value:
             return False
@@ -816,16 +853,16 @@ class ParenValueKey:
         for _ in range(wrappers):
             if skipped is None:
                 return False
-            index = self.SPACE.match(text, skipped).end()
+            index = skipped
             if index >= len(text) or text[index] != ')':
                 return False
             skipped = self.skip_erased(text, index + 1)
         if skipped is None:
             return False
+        # skip_erased already passed line breaks and comments before the
+        # comma or brace (or before the end of a call cut at the end of the
+        # text).
         index = skipped
-        # Line breaks may sit before the comma or brace (or before the end of
-        # a call that is cut at the end of the text).
-        index = self.TRAIL.match(text, index).end()
         return index >= len(text) or text[index] in ',}'
 
 
@@ -833,11 +870,12 @@ class ParenValueKey:
 CORS_ORIGIN_TRUE_KEY = ParenValueKey(r'true(?![A-Za-z0-9_$])')
 
 
-def _js_call_argument(line: str, open_paren: int) -> str:
+def _js_call_argument(line: str, open_paren: int, js: bool = True) -> str:
     """Return the text inside the balanced call parentheses that start at open_paren.
 
-    Brackets inside string literals are skipped. An unbalanced call (the
-    arguments continue on a later line) returns the rest of the line.
+    Brackets inside string literals, regex literals and (in JavaScript)
+    comments are skipped. An unbalanced call (the arguments continue on a
+    later line) returns the rest of the line.
     """
     depth = 0
     quote = ''
@@ -852,6 +890,9 @@ def _js_call_argument(line: str, open_paren: int) -> str:
                 quote = ''
         elif char in '"\'`':
             quote = char
+        elif js and _skip_js_comment(line, index) is not None:
+            index = _skip_js_comment(line, index)
+            continue
         elif char == '/' and regex_literal_end(line, index) is not None:
             index = regex_literal_end(line, index)
             continue
@@ -1001,7 +1042,7 @@ def cors_closed_nullish(line: str, js: bool) -> bool:
     """True when a closed cors(...) call on this line passes only a default argument."""
     for call in bounded_name_matches(r'(?P<name>cors)[ \t]*\(', line, js):
         open_paren = call.end() - 1
-        argument = _js_call_argument(line, open_paren)
+        argument = _js_call_argument(line, open_paren, js)
         end = open_paren + 1 + len(argument)
         if end >= len(line) or line[end] != ')':
             continue
@@ -1097,6 +1138,12 @@ def multiline_cors_wildcard(scan_text: str, js: bool) -> List[int]:
                     quote = ''
             elif char in '"\'`':
                 quote = char
+            elif js and _skip_js_comment(scan_text, position) is not None:
+                comment_end = _skip_js_comment(scan_text, position)
+                if any(c in _JS_LINE_BREAKS for c in scan_text[position:comment_end]):
+                    spans = True
+                position = comment_end
+                continue
             elif char == '/' and regex_literal_end(scan_text, position) is not None:
                 position = regex_literal_end(scan_text, position)
                 continue
@@ -1117,16 +1164,21 @@ def multiline_cors_wildcard(scan_text: str, js: bool) -> List[int]:
         # A cut call gets no closing parenthesis: its text simply ends, as an
         # unbalanced call on one line does.
         closer = ')' if closes[index] is not None else ''
-        joined = 'cors(' + re.sub(r'[\r\n\u2028\u2029]', ' ', argument) + closer
+        # Keep line breaks intact for cors_option so a // line comment on the
+        # raw-text path ends at its original line break instead of swallowing a
+        # continuation (such as && allowList, .slice(1), or ? a : b) on the
+        # next line.
+        raw_joined = 'cors(' + argument + closer
+        flat = re.sub(r'[\r\n\u2028\u2029]', ' ', argument)
+        joined = 'cors(' + flat + closer
         # Only a call that closes is known to be empty; a cut call has more
         # arguments after the cut.
         # cors(undefined), cors(null), cors(void 0) and cors({}) merge the
         # defaults too, also inside transparent parentheses and when a
         # formatter puts the argument on its own line. An erased suffix on
         # an empty object, such as `{} as CorsOptions` or `{}!`, counts too.
-        flat = re.sub(r'[\r\n\u2028\u2029]', ' ', argument)
         empty = closes[index] is not None and cors_nullish_argument(flat, js)
-        if empty or cors_option(joined, js, CORS_ORIGIN_STAR_KEY) or cors_option(joined, js, CORS_ORIGIN_TRUE_KEY) or cors_options_without_origin(joined, js):
+        if empty or cors_option(raw_joined, js, CORS_ORIGIN_STAR_KEY) or cors_option(raw_joined, js, CORS_ORIGIN_TRUE_KEY) or cors_options_without_origin(joined, js):
             found[index] = True
     return [call.start() for index, call in enumerate(calls) if found[index]]
 
@@ -1135,7 +1187,7 @@ def cors_option(line: str, js: bool, key: ParenValueKey) -> bool:
     """True when a cors(...) call on this line passes an object literal whose
     own top-level property matches key."""
     for call in bounded_name_matches(r'(?P<name>cors)[ \t]*\(', line, js):
-        argument = _js_call_argument(line, call.end() - 1)
+        argument = _js_call_argument(line, call.end() - 1, js)
         stripped = argument.lstrip()
         # Transparent parentheses (cors(({ origin: "*" }))) pass the same
         # object literal, so peel them and require the matching closers later.
@@ -1159,6 +1211,9 @@ def cors_option(line: str, js: bool, key: ParenValueKey) -> bool:
                 if char == quote:
                     quote = ''
                 index += 1
+                continue
+            if js and _skip_js_comment(stripped, index) is not None:
+                index = _skip_js_comment(stripped, index)
                 continue
             if depth == 1 and not identifier_part(stripped[index - 1:index], js) and key.match(stripped, index):
                 return True
@@ -1281,7 +1336,7 @@ def _skip_ts_assertions(rest: str, end_brace: bool = False) -> Optional[str]:
     None when a type cannot be read up to the end of the expression. With
     end_brace, a top-level } (the end of an object literal) also ends a type."""
     while True:
-        rest = rest.lstrip()
+        rest = rest[ParenValueKey.skip_trivia(rest, 0):]
         if rest.startswith('!') and not rest.startswith('!='):
             rest = rest[1:]
             continue
@@ -1301,14 +1356,17 @@ def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
     a logical operator (&&, ||, ??). A conditional type
     (`T extends U ? A : B`) stays inside the type, including a nested one
     and `infer`. A `?` with no open `extends` is a value ternary and ends
-    the type. With end_brace, a top-level } also ends a type. Returns None
-    for an empty type, an unbalanced bracket, or a conditional that has not
-    closed."""
+    the type. JavaScript comments inside the type are skipped so operators
+    or brackets in comment text do not alter parsing. With end_brace, a
+    top-level } also ends a type. Returns None for an empty type, an
+    unbalanced bracket, or a conditional that has not closed."""
     closers = []  # type: List[str]
     quote = ''
     index = 0
     extends_open = 0
     conditionals = 0
+    has_token = False
+    comments = []  # type: List[Tuple[int, int]]
     while index < len(text):
         char = text[index]
         if quote:
@@ -1319,10 +1377,18 @@ def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
                 quote = ''
         elif char in '"\'`':
             quote = char
+            has_token = True
+        elif text.startswith('/*', index) or text.startswith('//', index):
+            end = _skip_js_comment(text, index)
+            comments.append((index, end))
+            index = end
+            continue
         elif text.startswith('=>', index):
+            has_token = True
             index += 2
             continue
         elif char in '([{<':
+            has_token = True
             closers.append(')]}>'['([{<'.index(char)])
         elif char in ')]}>':
             if not closers:
@@ -1331,7 +1397,8 @@ def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
                 break
             if closers.pop() != char:
                 return None  # A bracket closed by the wrong kind.
-        elif not closers and _extends_opens_conditional(text, index):
+        elif not closers and char == 'e' and _extends_opens_conditional(text, index, comments):
+            has_token = True
             extends_open += 1
             index += len('extends')
             continue
@@ -1350,8 +1417,10 @@ def _skip_ts_type(text: str, end_brace: bool = False) -> Optional[str]:
             continue
         elif not closers and (char in ',;' or text.startswith('&&', index) or text.startswith('||', index)):
             break
+        elif not char.isspace():
+            has_token = True
         index += 1
-    if quote or closers or conditionals or extends_open or not text[:index].strip():
+    if quote or closers or conditionals or extends_open or not has_token:
         return None
     return text[index:]
 
@@ -1425,6 +1494,9 @@ def _closed_by_wrappers(stripped: str, wrappers: int, js: bool = False) -> bool:
                 quote = ''
         elif char in '"\'`':
             quote = char
+        elif js and _skip_js_comment(stripped, index) is not None:
+            index = _skip_js_comment(stripped, index)
+            continue
         elif char == '/' and regex_literal_end(stripped, index) is not None:
             index = regex_literal_end(stripped, index)
             continue
@@ -1437,14 +1509,14 @@ def _closed_by_wrappers(stripped: str, wrappers: int, js: bool = False) -> bool:
                 for _ in range(wrappers):
                     if rest is None:
                         return False
-                    rest = rest.lstrip()
+                    rest = rest[ParenValueKey.skip_trivia(rest, 0):] if js else rest.lstrip()
                     if not rest.startswith(')'):
                         return False
                     rest = skip(rest[1:])
                 if rest is None:
                     return False
                 # Only the end of the cors argument or the next argument may follow.
-                rest = rest.lstrip()
+                rest = rest[ParenValueKey.skip_trivia(rest, 0):] if js else rest.lstrip()
                 return not rest or rest.startswith(',')
         index += 1
     return True
@@ -3877,15 +3949,34 @@ def _ts_keyword(text: str, index: int, word: str) -> bool:
     return end >= len(text) or not (text[end].isalnum() or text[end] in '_$\u200c\u200d')
 
 
-def _decimal_point(text: str, dot: int) -> bool:
+def _skip_ws_and_comments_back(
+    text: str, pos: int, comments: Optional[List[Tuple[int, int]]], ci: int
+) -> Tuple[int, int]:
+    """Step pos backwards over whitespace and any recorded JS comment spans."""
+    while pos >= 0:
+        if text[pos].isspace():
+            pos -= 1
+            continue
+        if comments:
+            while ci >= 0 and comments[ci][0] > pos:
+                ci -= 1
+            if ci >= 0 and comments[ci][0] <= pos < comments[ci][1]:
+                pos = comments[ci][0] - 1
+                ci -= 1
+                continue
+        break
+    return pos, ci
+
+
+def _decimal_point(
+    text: str, dot: int, comments: Optional[List[Tuple[int, int]]] = None, ci: int = -1
+) -> bool:
     """True when the dot is a trailing numeric decimal, not member access.
 
     `1. extends` is a numeric literal. `ns.extends` and `1.0.extends` are
     property names. The digit run before a member dot already contains a dot.
     """
-    prev = dot - 1
-    while prev >= 0 and text[prev].isspace():
-        prev -= 1
+    prev, _ = _skip_ws_and_comments_back(text, dot - 1, comments, ci)
     if prev < 0 or not text[prev].isdigit():
         return False
     while prev >= 0 and text[prev].isdigit():
@@ -3893,7 +3984,9 @@ def _decimal_point(text: str, dot: int) -> bool:
     return not (prev >= 0 and text[prev] == '.')
 
 
-def _extends_opens_conditional(text: str, index: int) -> bool:
+def _extends_opens_conditional(
+    text: str, index: int, comments: Optional[List[Tuple[int, int]]] = None
+) -> bool:
     """True when `extends` at index opens a conditional type.
 
     `ns.extends` is a property name. `1. extends` is a numeric literal.
@@ -3904,10 +3997,9 @@ def _extends_opens_conditional(text: str, index: int) -> bool:
     """
     if not _ts_keyword(text, index, 'extends'):
         return False
-    cursor = index - 1
-    while cursor >= 0 and text[cursor].isspace():
-        cursor -= 1
-    if cursor >= 0 and text[cursor] == '.' and not _decimal_point(text, cursor):
+    ci = len(comments) - 1 if comments else -1
+    cursor, ci = _skip_ws_and_comments_back(text, index - 1, comments, ci)
+    if cursor >= 0 and text[cursor] == '.' and not _decimal_point(text, cursor, comments, ci):
         return False
     if cursor < 0 or not (text[cursor].isalnum() or text[cursor] in '_$\u200c\u200d'):
         return True
@@ -3915,9 +4007,7 @@ def _extends_opens_conditional(text: str, index: int) -> bool:
     while name_end >= 0 and (text[name_end].isalnum() or text[name_end] in '_$\u200c\u200d'):
         name_end -= 1
     name_start = name_end + 1
-    cursor = name_start - 1
-    while cursor >= 0 and text[cursor].isspace():
-        cursor -= 1
+    cursor, ci = _skip_ws_and_comments_back(text, name_start - 1, comments, ci)
     infer_at = cursor - len('infer') + 1
     if infer_at >= 0 and _ts_keyword(text, infer_at, 'infer') and infer_at + len('infer') - 1 == cursor:
         return False

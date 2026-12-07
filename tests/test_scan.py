@@ -421,6 +421,49 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.check_line(line, 'wildcard-cors', False)
 
+    def test_codex_comment_after_cors_origin_literal_on_raw_text(self) -> None:
+        # An ambiguous slash makes classify_file() scan raw text, so a comment
+        # after the origin literal is still there. A comment does not change
+        # the value, so the wildcard is reported, while a line comment still
+        # ends at its line break so a continuation on the next line counts.
+        for source in ('const r = a / b; app.use(cors({origin: "*" /* any */}));\n',
+                       'const r = a / b; app.use(cors({origin: true // all\n}));\n',
+                       'const re = /x/; app.use(cors({origin: true /* all */, credentials: true}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* any */}));\n',
+                       'const r = a / b; app.use(cors({origin: /* any */ ("*" /* x */) /* y */}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*", // any\n  credentials: true,\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: true // all\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" // any\n  as const\n}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* && note */}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* || ? , ] ) */}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as (string /* ) */) /* [ */}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as T extends infer U /* ? */ extends string ? A : B}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as /* infer */ U extends string ? A : B}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as 1. /* c */ extends number ? A : B}));\n',
+                       'const r = a / b; app.use(cors(({origin: "*" as const /* ) */})));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" as const // && note )\n}));\n'):
+            with self.subTest(source=source):
+                self.assertTrue(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', source)))
+        for source in ('const r = a / b; app.use(cors({origin: "*" /* any */ && allowList}));\n',
+                       'const r = a / b; app.use(cors({origin: true /* all */ ? allowList : false}));\n',
+                       'const r = a / b; app.use(cors({origin: ("*" /* x */).slice(1)}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* , */ && allowList}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as const /* && */ ? allowList : false}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as ns /* c */ . /* c */ extends ? allowList : false}));\n',
+                       'const r = a / b; app.use(cors({origin: "*" as /* comment only */}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" as const // note\n  && allowList\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: "*" // comment\n  && allowList\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: true // comment\n  ? allowList : false\n}));\n',
+                       'const r = a / b;\napp.use(cors({\n  origin: ("*") // comment\n  .slice(1)\n}));\n'):
+            with self.subTest(source=source):
+                self.assertFalse(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', source)))
+        # Chained conditional types after comments stay linear in size.
+        chained = '/* c */ T extends U ? A : ' * 4000 + 'B'
+        long_source = 'const r = a / b; app.use(cors({origin: "*" as ' + chained + '}));\n'
+        started = time.process_time()
+        self.assertTrue(any(f.rule == 'wildcard-cors' for f in classify_file('x.ts', long_source)))
+        self.assertLess(time.process_time() - started, 3.0)
+
     def test_codex_complete_typescript_assertion_type_after_cors_origin(self) -> None:
         # Codex r4798689862: the whole asserted type is erased, not only a
         # plain, dotted or array name.
